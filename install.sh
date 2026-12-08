@@ -138,7 +138,9 @@ download_binary() {
   local asset="veil22-linux-${arch}"
   local tmp
   tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' RETURN
+  local tmp_q
+  printf -v tmp_q '%q' "$tmp"
+  trap "rm -rf -- ${tmp_q}; trap - RETURN" RETURN
 
   if [[ "$FROM_SOURCE" == "true" ]]; then
     require_cmd go

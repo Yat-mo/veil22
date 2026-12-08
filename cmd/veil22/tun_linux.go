@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xjasonlyu/tun2socks/v2/engine"
+	"github.com/xjasonlyu/tun2socks/v2/log"
 )
 
 // startTunFromSocket connects to the Android VpnService's abstract Unix domain socket
@@ -17,6 +18,13 @@ import (
 func startTunFromSocket(socketName, socksAddr string, mtu int) (func(), error) {
 	if mtu <= 0 {
 		mtu = 1500
+	}
+	// tun2socks parses the level with zapcore.ParseLevel ("debug"|"info"|"warn"|"error"|...);
+	// engine.Start() calls log.Fatalf on a bad key and would kill the whole app,
+	// so validate up front and return an error instead.
+	const logLevel = "warn"
+	if _, err := log.ParseLevel(logLevel); err != nil {
+		return nil, fmt.Errorf("tun2socks log level %q: %w", logLevel, err)
 	}
 	var uc *net.UnixConn
 	var err error
@@ -61,7 +69,7 @@ func startTunFromSocket(socketName, socksAddr string, mtu int) (func(), error) {
 		MTU:                      mtu,
 		Proxy:                    "socks5://" + socksAddr,
 		Device:                   fmt.Sprintf("fd://%d", tunFD),
-		LogLevel:                 "warning",
+		LogLevel:                 logLevel,
 		TCPModerateReceiveBuffer: true,
 		TCPSendBufferSize:        "4MB",
 		TCPReceiveBufferSize:     "4MB",

@@ -3,6 +3,53 @@ import Foundation
 import Security
 import SwiftUI
 
+// MARK: - Alma Native Design Tokens (automatic Light / Dark via system appearance)
+
+private enum AlmaTheme {
+    private static func dynamic(light: (CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat), alpha: CGFloat = 1) -> Color {
+        let ns = NSColor(name: nil) { appearance in
+            let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let c = isDark ? dark : light
+            return NSColor(srgbRed: c.0 / 255, green: c.1 / 255, blue: c.2 / 255, alpha: alpha)
+        }
+        return Color(nsColor: ns)
+    }
+
+    // Exact tokens from Alma (:root light / [data-theme="dark"] One Dark)
+    static let bg        = dynamic(light: (248, 250, 252), dark: (40, 44, 52))     // #F8FAFC / #282C34
+    static let card      = dynamic(light: (255, 255, 255), dark: (33, 37, 43))     // #FFFFFF / #21252B
+    static let muted     = dynamic(light: (241, 245, 249), dark: (59, 64, 76))     // #F1F5F9 / #3B404C
+    static let secondary = dynamic(light: (232, 236, 241), dark: (62, 68, 81))     // #E8ECF1 / #3E4451
+    static let border    = dynamic(light: (226, 232, 240), dark: (62, 68, 81))     // #E2E8F0 / #3E4451
+
+    static let fg        = dynamic(light: (26, 26, 26),    dark: (220, 223, 228))  // #1A1A1A / #DCDFE4
+    static let fgSub     = dynamic(light: (30, 41, 59),    dark: (180, 186, 198))  // #1E293B / #B4BAC6
+    static let fgMuted   = dynamic(light: (100, 116, 139), dark: (139, 146, 164))  // #64748B / #8B92A4
+
+    static let primary   = dynamic(light: (114, 153, 160), dark: (97, 175, 239))   // #7299A0 / #61AFEF
+    static let primaryFg = dynamic(light: (248, 250, 252), dark: (12, 17, 26))     // #F8FAFC / #0C111A
+    static let statusOk  = dynamic(light: (61, 158, 160),  dark: (152, 195, 121))  // #3D9EA0 / #98C379
+    static let warn      = dynamic(light: (184, 137, 31),  dark: (229, 192, 123))  // #B8891F / #E5C07B
+    static let danger    = dynamic(light: (196, 92, 92),   dark: (224, 108, 117))  // #C45C5C / #E06C75
+}
+
+private func loadEmblemNSImage() -> NSImage? {
+    if let url = Bundle.main.url(forResource: "emblem", withExtension: "png"),
+       let img = NSImage(contentsOf: url) {
+        return img
+    }
+    let fallbacks = [
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/emblem.png"),
+        URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("clients/macos/emblem.png"),
+    ]
+    for u in fallbacks {
+        if let img = NSImage(contentsOf: u) { return img }
+    }
+    return nil
+}
+
+private let cachedEmblemImage: NSImage? = loadEmblemNSImage()
+
 // MARK: - Models
 
 struct NodeProfile: Identifiable, Codable, Equatable {
@@ -88,14 +135,6 @@ enum ConnectionPhase: Equatable {
 }
 
 // MARK: - Formatting helpers
-
-func formatBytes(_ bytes: UInt64) -> String {
-    let d = Double(bytes)
-    if d < 1024 { return "\(bytes) B" }
-    if d < 1024 * 1024 { return String(format: "%.1f KB", d / 1024) }
-    if d < 1024 * 1024 * 1024 { return String(format: "%.2f MB", d / (1024 * 1024)) }
-    return String(format: "%.2f GB", d / (1024 * 1024 * 1024))
-}
 
 func formatRate(_ bps: Double) -> String {
     if bps < 1024 { return String(format: "%.0f B/s", max(0, bps)) }
@@ -208,7 +247,7 @@ enum SystemProxyHelper {
                 _ = runNetworkSetup(["-setsecurewebproxystate", svc, "on"])
                 _ = runNetworkSetup(["-setproxybypassdomains", svc, "127.0.0.1", "localhost", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "*.local"])
                 if r1.0 != 0 {
-                    return "設定系統代理失敗（\(svc)）：可能需要管理員權限"
+                    return "設定系統代理失敗（\(svc)）"
                 }
             } else {
                 _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "off"])
@@ -220,7 +259,7 @@ enum SystemProxyHelper {
     }
 }
 
-// MARK: - Controller
+// MARK: - Controller (All UI state lives here — avoids SwiftUI @State macro dependency under swiftc)
 
 @MainActor
 final class VeilController: ObservableObject {
@@ -235,7 +274,7 @@ final class VeilController: ObservableObject {
     @Published var showImport: Bool = false
     @Published var importName: String = ""
     @Published var importURI: String = ""
-    @Published var showTuning: Bool = false
+    @Published var showSettings: Bool = false
     @Published var showLogs: Bool = false
     @Published var portText: String = "10808"
 
@@ -248,12 +287,17 @@ final class VeilController: ObservableObject {
     private var proxyServicesTouched: [String] = []
     private var settingsURL: URL
 
-    init() {
+    init(loadDisk: Bool = true) {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("Veil22", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        if loadDisk {
+            try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        }
         settingsURL = base.appendingPathComponent("settings.json")
-        loadSettings()
+        if loadDisk {
+            loadSettings()
+        }
+        portText = "\(settings.listenPort)"
     }
 
     var selectedProfile: NodeProfile? {
@@ -285,7 +329,7 @@ final class VeilController: ObservableObject {
     func showToast(_ msg: String) {
         toast = msg
         Task {
-            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
             if toast == msg { toast = nil }
         }
     }
@@ -301,7 +345,7 @@ final class VeilController: ObservableObject {
         settings.profiles.append(prof)
         settings.selectedID = prof.id
         saveSettings()
-        showToast("已新增節點：\(prof.name)")
+        showToast("已新增：\(prof.name)")
         return true
     }
 
@@ -312,18 +356,14 @@ final class VeilController: ObservableObject {
             settings.selectedID = settings.profiles.first?.id
         }
         saveSettings()
-        if wasRunningThis {
-            stop()
-        }
+        if wasRunningThis { stop() }
     }
 
     func selectProfile(_ prof: NodeProfile) {
         guard settings.selectedID != prof.id else { return }
         settings.selectedID = prof.id
         saveSettings()
-        if phase == .running {
-            restart()
-        }
+        if phase == .running { restart() }
     }
 
     private func engineURL() -> URL? {
@@ -340,10 +380,8 @@ final class VeilController: ObservableObject {
 
     func toggle() {
         switch phase {
-        case .running, .starting:
-            stop()
-        case .stopped, .failed:
-            start()
+        case .running, .starting: stop()
+        case .stopped, .failed: start()
         }
     }
 
@@ -362,7 +400,7 @@ final class VeilController: ObservableObject {
             return
         }
         guard let bin = engineURL() else {
-            phase = .failed("找不到內嵌 veil22 引擎執行檔")
+            phase = .failed("找不到內嵌 veil22 引擎")
             onStateChange?(phase)
             return
         }
@@ -403,7 +441,6 @@ final class VeilController: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 for line in lines {
-                    // Never echo raw veil22:// URI secrets into logs.
                     if line.contains("veil22://") { continue }
                     self.logs.append(line)
                     if self.logs.count > 100 { self.logs.removeFirst(self.logs.count - 100) }
@@ -422,8 +459,7 @@ final class VeilController: ObservableObject {
                     self.setSystemProxy(false, silent: true)
                 }
                 if proc.terminationStatus != 0 && self.phase != .stopped {
-                    let last = self.logs.last ?? "exit \(proc.terminationStatus)"
-                    self.phase = .failed(last)
+                    self.phase = .failed(self.logs.last ?? "exit \(proc.terminationStatus)")
                 } else {
                     self.phase = .stopped
                 }
@@ -486,10 +522,10 @@ final class VeilController: ObservableObject {
         systemProxyActive = enable
         if enable {
             proxyServicesTouched = svcs
-            if !silent { showToast("已開啟系統代理（127.0.0.1:\(settings.listenPort)）") }
+            if !silent { showToast("已開啟系統代理") }
         } else {
             proxyServicesTouched = []
-            if !silent { showToast("已關閉並還原系統代理") }
+            if !silent { showToast("已關閉系統代理") }
         }
     }
 
@@ -525,7 +561,7 @@ final class VeilController: ObservableObject {
                 onStateChange?(.running)
             }
         } catch {
-            // Engine still booting during initial ticks.
+            // Engine still booting.
         }
     }
 
@@ -543,9 +579,8 @@ final class VeilController: ObservableObject {
                 let rep = try JSONDecoder().decode(PingReply.self, from: data)
                 if rep.ok, let ms = rep.ping_ms {
                     pingMs = ms
-                    showToast("隧道延遲：\(ms) ms")
                 } else {
-                    showToast("測速失敗：\(rep.error ?? "無法連線")")
+                    showToast("測速失敗")
                 }
             } catch {
                 showToast("測速逾時")
@@ -558,41 +593,162 @@ final class VeilController: ObservableObject {
         let cmd = "export https_proxy=http://127.0.0.1:\(p) http_proxy=http://127.0.0.1:\(p) all_proxy=socks5h://127.0.0.1:\(p)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
-        showToast("已複製終端機代理指令")
+        showToast("已複製終端機指令")
+    }
+
+    func copyEndpoint() {
+        let host = settings.allowLAN ? (primaryLANIP() ?? "127.0.0.1") : "127.0.0.1"
+        let ep = "socks5://\(host):\(settings.listenPort)"
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(ep, forType: .string)
+        showToast("已複製 \(ep)")
+    }
+
+    func copyLogs() {
+        let text = logs.suffix(60).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast("已複製日誌")
     }
 }
 
-// MARK: - SwiftUI Interface
+// MARK: - Clean Menu Bar Icon (broken circle + tilted 4-point star motif in Alma palette)
+
+func makeMenuBarIcon(phase: ConnectionPhase) -> NSImage {
+    let sz = NSSize(width: 18, height: 18)
+    let img = NSImage(size: sz, flipped: true) { rect in
+        guard let cg = NSGraphicsContext.current?.cgContext else { return false }
+        let cx = rect.midX
+        let cy = rect.midY
+
+        let color: NSColor
+        switch phase {
+        case .stopped:  color = NSColor.black
+        case .running:  color = NSColor(srgbRed: 61/255, green: 158/255, blue: 160/255, alpha: 1) // Alma teal #3D9EA0
+        case .starting: color = NSColor(srgbRed: 212/255, green: 168/255, blue: 67/255, alpha: 1) // Alma amber #D4A843
+        case .failed:   color = NSColor(srgbRed: 196/255, green: 92/255, blue: 92/255, alpha: 1)  // Alma coral #C45C5C
+        }
+
+        cg.setStrokeColor(color.cgColor)
+        cg.setLineWidth(1.65)
+        cg.setLineCap(.round)
+        cg.addArc(center: CGPoint(x: cx, y: cy), radius: 6.8,
+                  startAngle: -0.25, endAngle: -.pi * 0.44, clockwise: false)
+        cg.strokePath()
+
+        cg.saveGState()
+        cg.translateBy(x: cx, y: cy)
+        cg.rotate(by: 14 * .pi / 180)
+        let r: CGFloat = 5.1
+        let ir: CGFloat = r * 0.27
+        let star = CGMutablePath()
+        star.move(to: CGPoint(x: 0, y: -r))
+        star.addLine(to: CGPoint(x: ir, y: -ir))
+        star.addLine(to: CGPoint(x: r, y: 0))
+        star.addLine(to: CGPoint(x: ir, y: ir))
+        star.addLine(to: CGPoint(x: 0, y: r))
+        star.addLine(to: CGPoint(x: -ir, y: ir))
+        star.addLine(to: CGPoint(x: -r, y: 0))
+        star.addLine(to: CGPoint(x: -ir, y: -ir))
+        star.closeSubpath()
+        cg.setFillColor(color.cgColor)
+        cg.addPath(star)
+        cg.fillPath()
+        cg.restoreGState()
+        return true
+    }
+    img.isTemplate = (phase == .stopped)
+    img.accessibilityDescription = "Veil22"
+    return img
+}
+
+// MARK: - Subtle Press Style & Calm Power Toggle
+
+private struct QuietPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.68 : 1.0)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
+private struct CalmPowerButton: View {
+    let phase: ConnectionPhase
+    let action: () -> Void
+
+    private var isConnected: Bool { phase == .running }
+    private var isStarting: Bool { phase == .starting }
+    private var isFailed: Bool {
+        if case .failed = phase { return true }
+        return false
+    }
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if isStarting {
+                    TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { tl in
+                        let deg = (tl.date.timeIntervalSinceReferenceDate * 320).truncatingRemainder(dividingBy: 360)
+                        Circle()
+                            .trim(from: 0, to: 0.28)
+                            .stroke(AlmaTheme.warn, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .frame(width: 50, height: 50)
+                            .rotationEffect(.degrees(deg))
+                    }
+                } else if isConnected {
+                    Circle()
+                        .fill(AlmaTheme.primary.opacity(0.16))
+                        .frame(width: 52, height: 52)
+                }
+
+                Circle()
+                    .fill(isConnected ? AlmaTheme.primary : AlmaTheme.muted)
+                    .frame(width: 42, height: 42)
+                    .overlay(
+                        Circle().stroke(
+                            isConnected ? .clear : (isFailed ? AlmaTheme.danger : AlmaTheme.border),
+                            lineWidth: 1
+                        )
+                    )
+
+                Image(systemName: "power")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(
+                        isConnected ? AlmaTheme.primaryFg
+                        : (isStarting ? AlmaTheme.warn : (isFailed ? AlmaTheme.danger : AlmaTheme.fgSub))
+                    )
+            }
+            .frame(width: 52, height: 52)
+            .contentShape(Circle())
+        }
+        .buttonStyle(QuietPressStyle())
+        .help(isConnected ? "斷開連線" : (isStarting ? "取消連線" : "立即連線"))
+    }
+}
+
+// MARK: - Minimal Alma-Style Popover View
 
 struct PopoverView: View {
     @ObservedObject var ctl: VeilController
 
-    private let bgSurface = Color(red: 0.08, green: 0.09, blue: 0.11)
-    private let cardSurface = Color(red: 0.13, green: 0.145, blue: 0.175)
-    private let borderColor = Color.white.opacity(0.08)
-    private let accentMint = Color(red: 0.16, green: 0.82, blue: 0.56)
-    private let accentAmber = Color(red: 0.96, green: 0.72, blue: 0.24)
-    private let accentRose = Color(red: 0.94, green: 0.36, blue: 0.38)
-
-    private var statusColor: Color {
+    private var dotColor: Color {
         switch ctl.phase {
-        case .running: return accentMint
-        case .starting: return accentAmber
-        case .stopped: return Color.white.opacity(0.35)
-        case .failed: return accentRose
+        case .running:  return AlmaTheme.statusOk
+        case .starting: return AlmaTheme.warn
+        case .stopped:  return AlmaTheme.fgMuted.opacity(0.55)
+        case .failed:   return AlmaTheme.danger
         }
     }
 
-    private var statusLabel: String {
+    private var statusText: String {
         switch ctl.phase {
         case .running:
-            if let up = ctl.status?.uptime_sec {
-                return "已連線 · \(formatUptime(up))"
-            }
+            if let up = ctl.status?.uptime_sec { return formatUptime(up) }
             return "已連線"
-        case .starting: return "正在握手..."
-        case .stopped: return "未連線"
-        case .failed: return "連線異常"
+        case .starting: return "連線中…"
+        case .stopped:  return "未連線"
+        case .failed:   return "異常"
         }
     }
 
@@ -600,246 +756,238 @@ struct PopoverView: View {
         ZStack(alignment: .bottom) {
             VStack(spacing: 12) {
                 headerBar
-                powerCard
-                if ctl.phase == .running || ctl.phase == .starting {
-                    telemetryGrid
-                }
+                heroCard
                 if case .failed(let msg) = ctl.phase {
                     Text(msg)
                         .font(.system(size: 11))
-                        .foregroundColor(accentRose)
+                        .foregroundColor(AlmaTheme.danger)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
-                        .background(accentRose.opacity(0.12))
-                        .cornerRadius(8)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(AlmaTheme.danger.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                if ctl.phase == .running {
+                    statsStrip
                 }
                 nodeSection
-                if ctl.showImport { importDrawer }
-                quickActionsRow
-                if ctl.showTuning { tuningDrawer }
-                if ctl.showLogs { logDrawer }
-                footerBar
+                if ctl.showImport { importCard }
+                if ctl.showSettings { settingsCard }
+                bottomBar
             }
             .padding(14)
 
             if let t = ctl.toast {
                 Text(t)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.white)
+                    .foregroundColor(AlmaTheme.primaryFg)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.86))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14), lineWidth: 1))
-                    .cornerRadius(8)
+                    .padding(.vertical, 5)
+                    .background(AlmaTheme.fg.opacity(0.9))
+                    .clipShape(Capsule())
                     .padding(.bottom, 10)
-                    .transition(.opacity)
+                    .allowsHitTesting(false)
             }
         }
-        .frame(width: 348)
-        .background(bgSurface)
-        .preferredColorScheme(.dark)
+        .frame(width: 312)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(AlmaTheme.bg)
         .onAppear { ctl.portText = "\(ctl.settings.listenPort)" }
     }
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 8, height: 8)
-                .shadow(color: ctl.phase == .running ? accentMint.opacity(0.7) : .clear, radius: 4)
+            if let ns = cachedEmblemImage {
+                Image(nsImage: ns)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 22, height: 22)
+                    .clipShape(Circle())
+            }
             Text("Veil22")
-                .font(.system(size: 15, weight: .semibold, design: .rounded))
-                .foregroundColor(.white)
-            Text("v1.1")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundColor(.white.opacity(0.45))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(Color.white.opacity(0.06))
-                .cornerRadius(4)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(AlmaTheme.fg)
+
             Spacer()
-            Text(statusLabel)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundColor(ctl.phase == .running ? accentMint : .white.opacity(0.55))
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                Text(statusText)
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundColor(ctl.phase == .stopped ? AlmaTheme.fgMuted : AlmaTheme.fgSub)
+            }
         }
     }
 
-    private var powerCard: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+    private var heroCard: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(ctl.selectedProfile?.name ?? "尚未匯入節點")
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
+                    .foregroundColor(AlmaTheme.fg)
                     .lineLimit(1)
+
                 if let p = ctl.selectedProfile {
-                    HStack(spacing: 5) {
-                        Text(p.mode == "direct-aead" ? "DIRECT" : "PHANTOM-TLS")
-                        Text("·")
-                        Text(p.cipher.uppercased())
-                        if p.pq {
-                            Text("· PQ")
-                                .foregroundColor(accentMint)
-                        }
-                    }
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.52))
-                    .lineLimit(1)
-                    Text(p.sni.isEmpty ? p.server : "\(p.server)  [\(p.sni)]")
+                    Text(verbatim: p.sni.isEmpty ? p.server : "\(p.server) · \(p.sni)")
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.42))
+                        .foregroundColor(AlmaTheme.fgMuted)
                         .lineLimit(1)
                 } else {
-                    Text("按下方「+」貼上 veil22:// 連結")
+                    Text("貼上 veil22:// 連結即可連線")
                         .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.45))
+                        .foregroundColor(AlmaTheme.fgMuted)
                 }
             }
-            Spacer()
-            Button(action: { ctl.toggle() }) {
-                ZStack {
-                    Circle()
-                        .fill(ctl.phase == .running ? accentMint : (ctl.phase == .starting ? accentAmber : Color.white.opacity(0.11)))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: "power")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundColor(ctl.phase == .running || ctl.phase == .starting ? Color.black : Color.white)
-                }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            CalmPowerButton(phase: ctl.phase) {
+                ctl.toggle()
             }
-            .buttonStyle(.plain)
-            .help(ctl.phase == .running ? "斷開連線" : "立即連線")
+            .padding(.trailing, -4)
         }
-        .padding(12)
-        .background(cardSurface)
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(ctl.phase == .running ? accentMint.opacity(0.35) : borderColor, lineWidth: 1))
-        .cornerRadius(12)
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .padding(.vertical, 10)
+        .background(AlmaTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(AlmaTheme.border, lineWidth: 1)
+        )
     }
 
-    private var telemetryGrid: some View {
+    private var statsStrip: some View {
         let st = ctl.status
-        return HStack(spacing: 8) {
-            metricTile(
-                title: "下載 ↓",
-                value: formatRate(st?.rx_rate_bps ?? 0),
-                sub: formatBytes(st?.rx_bytes ?? 0),
-                tint: accentMint
-            )
-            metricTile(
-                title: "上載 ↑",
-                value: formatRate(st?.tx_rate_bps ?? 0),
-                sub: formatBytes(st?.tx_bytes ?? 0),
-                tint: Color(red: 0.42, green: 0.72, blue: 1.0)
-            )
+        return HStack(spacing: 10) {
+            Text(verbatim: "↓ \(formatRate(st?.rx_rate_bps ?? 0))")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(AlmaTheme.fg)
+            Text(verbatim: "↑ \(formatRate(st?.tx_rate_bps ?? 0))")
+                .font(.system(size: 11, design: .monospaced))
+                .monospacedDigit()
+                .foregroundColor(AlmaTheme.fgMuted)
+            Spacer()
             Button(action: { ctl.measurePing() }) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text("延遲")
-                            .font(.system(size: 10))
-                            .foregroundColor(.white.opacity(0.48))
-                        Spacer()
-                        Image(systemName: ctl.pinging ? "arrow.triangle.2.circlepath" : "bolt.fill")
-                            .font(.system(size: 9))
-                            .foregroundColor(accentAmber)
-                    }
-                    Text(ctl.pingMs.map { "\($0) ms" } ?? "測速")
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.white)
-                    Text("\(st?.sessions ?? 0) 池 · \(st?.active_streams ?? 0) 流")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.42))
-                }
-                .padding(9)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(cardSurface)
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderColor, lineWidth: 1))
-                .cornerRadius(10)
+                Text(ctl.pinging ? "…" : (ctl.pingMs.map { "\($0) ms" } ?? "測速"))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(ctl.pingMs != nil ? AlmaTheme.statusOk : AlmaTheme.primary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(AlmaTheme.muted)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             }
-            .buttonStyle(.plain)
-            .help("點擊即時測試隧道 RTT")
+            .buttonStyle(QuietPressStyle())
+            .help("測試隧道延遲")
         }
-    }
-
-    private func metricTile(title: String, value: String, sub: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.system(size: 10))
-                .foregroundColor(tint.opacity(0.9))
-            Text(value)
-                .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Text(sub)
-                .font(.system(size: 9.5, design: .monospaced))
-                .foregroundColor(.white.opacity(0.42))
-        }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(cardSurface)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderColor, lineWidth: 1))
-        .cornerRadius(10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(AlmaTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(AlmaTheme.border, lineWidth: 1)
+        )
     }
 
     private var nodeSection: some View {
         VStack(spacing: 6) {
-            HStack {
-                Text("節點（\(ctl.settings.profiles.count)）")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.6))
+            HStack(spacing: 8) {
+                Text(verbatim: ctl.settings.profiles.isEmpty ? "節點" : "節點 (\(ctl.settings.profiles.count))")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(AlmaTheme.fgMuted)
                 Spacer()
-                Button(action: pasteFromClipboard) {
-                    Label("貼上導入", systemImage: "doc.on.clipboard")
-                        .font(.system(size: 10.5))
+                Button("貼上") { pasteFromClipboard() }
+                    .buttonStyle(QuietPressStyle())
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(AlmaTheme.primary)
+                Button(ctl.showImport ? "收起" : "+ 新增") {
+                    withAnimation(.easeInOut(duration: 0.14)) { ctl.showImport.toggle() }
                 }
-                .buttonStyle(.plain)
-                .foregroundColor(accentMint)
-                .padding(.trailing, 6)
-
-                Button(action: { withAnimation(.easeInOut(duration: 0.15)) { ctl.showImport.toggle() } }) {
-                    Image(systemName: ctl.showImport ? "minus.circle.fill" : "plus.circle.fill")
-                        .font(.system(size: 13))
-                        .foregroundColor(.white.opacity(0.75))
-                }
-                .buttonStyle(.plain)
+                .buttonStyle(QuietPressStyle())
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(AlmaTheme.fgSub)
             }
+            .padding(.horizontal, 2)
 
-            if !ctl.settings.profiles.isEmpty {
-                ScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(ctl.settings.profiles) { prof in
-                            let selected = prof.id == ctl.selectedProfile?.id
-                            HStack(spacing: 8) {
-                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(selected ? accentMint : .white.opacity(0.28))
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(prof.name)
-                                        .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                        .foregroundColor(.white)
-                                        .lineLimit(1)
-                                    Text(prof.server)
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundColor(.white.opacity(0.42))
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Button(action: { ctl.deleteProfile(prof) }) {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(.white.opacity(0.32))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(selected ? Color.white.opacity(0.08) : cardSurface.opacity(0.6))
-                            .cornerRadius(8)
-                            .contentShape(Rectangle())
-                            .onTapGesture { ctl.selectProfile(prof) }
-                        }
-                    }
+            if ctl.settings.profiles.isEmpty {
+                Text("尚無節點")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(AlmaTheme.fgMuted)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                    .background(AlmaTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            } else if ctl.settings.profiles.count > 4 {
+                ScrollView(.vertical, showsIndicators: false) {
+                    groupedNodeRows
                 }
-                .frame(maxHeight: 112)
+                .frame(height: 176)
+                .background(AlmaTheme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            } else {
+                groupedNodeRows
+                    .background(AlmaTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            }
+        }
+    }
+
+    private var groupedNodeRows: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(ctl.settings.profiles.enumerated()), id: \.element.id) { idx, prof in
+                if idx > 0 {
+                    Rectangle()
+                        .fill(AlmaTheme.border)
+                        .frame(height: 0.75)
+                        .padding(.leading, 32)
+                }
+                let selected = prof.id == ctl.selectedProfile?.id
+                HStack(spacing: 10) {
+                    if selected {
+                        Circle()
+                            .fill(AlmaTheme.primary)
+                            .frame(width: 7.5, height: 7.5)
+                    } else {
+                        Circle()
+                            .stroke(AlmaTheme.border, lineWidth: 1.25)
+                            .frame(width: 7.5, height: 7.5)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(prof.name)
+                            .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                            .foregroundColor(selected ? AlmaTheme.fg : AlmaTheme.fgSub)
+                            .lineLimit(1)
+                        Text(verbatim: prof.sni.isEmpty ? prof.server : "\(prof.server) · \(prof.sni)")
+                            .font(.system(size: 9.8, design: .monospaced))
+                            .foregroundColor(AlmaTheme.fgMuted)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button(action: { ctl.deleteProfile(prof) }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundColor(AlmaTheme.fgMuted.opacity(0.7))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("刪除節點")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8.5)
+                .contentShape(Rectangle())
+                .onTapGesture { ctl.selectProfile(prof) }
             }
         }
     }
@@ -849,117 +997,122 @@ struct PopoverView: View {
             _ = ctl.importURI(str)
         } else {
             ctl.showImport = true
-            ctl.showToast("剪貼簿冇偵測到 veil22:// 連結")
+            ctl.showToast("剪貼簿冇 veil22:// 連結")
         }
     }
 
-    private var importDrawer: some View {
+    private var importCard: some View {
         VStack(spacing: 7) {
-            TextField("備註名稱（可留空）", text: $ctl.importName)
-                .textFieldStyle(.roundedBorder)
+            TextField("名稱（可留空）", text: $ctl.importName)
+                .textFieldStyle(.plain)
                 .font(.system(size: 11.5))
+                .foregroundColor(AlmaTheme.fg)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(AlmaTheme.muted)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
             TextField("veil22://...", text: $ctl.importURI)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 11, design: .monospaced))
-            HStack {
+                .textFieldStyle(.plain)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(AlmaTheme.fg)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(AlmaTheme.muted)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            HStack(spacing: 8) {
                 Spacer()
                 Button("取消") {
                     ctl.importName = ""
                     ctl.importURI = ""
                     ctl.showImport = false
                 }
-                .controlSize(.small)
-                Button("儲存節點") {
+                .buttonStyle(QuietPressStyle())
+                .font(.system(size: 11))
+                .foregroundColor(AlmaTheme.fgMuted)
+
+                Button("儲存") {
                     if ctl.importURI(ctl.importURI, customName: ctl.importName) {
                         ctl.importName = ""
                         ctl.importURI = ""
                         ctl.showImport = false
                     }
                 }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-                .tint(accentMint)
+                .buttonStyle(QuietPressStyle())
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(AlmaTheme.primaryFg)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 4)
+                .background(AlmaTheme.primary)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
         }
         .padding(10)
-        .background(cardSurface)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderColor, lineWidth: 1))
-        .cornerRadius(10)
+        .background(AlmaTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
     }
 
-    private var quickActionsRow: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Button(action: { ctl.setSystemProxy(!ctl.systemProxyActive) }) {
-                    HStack(spacing: 5) {
-                        Image(systemName: ctl.systemProxyActive ? "network.badge.shield.half.filled" : "network")
-                            .font(.system(size: 11))
-                        Text(ctl.systemProxyActive ? "系統代理：開" : "系統代理：關")
-                            .font(.system(size: 11, weight: .medium))
+    private func choiceRow(_ title: String, options: [Int], suffix: String, current: Int, onPick: @escaping (Int) -> Void) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 11))
+                .foregroundColor(AlmaTheme.fgSub)
+            Spacer()
+            HStack(spacing: 4) {
+                ForEach(options, id: \.self) { val in
+                    let active = (val == current)
+                    Button(action: { onPick(val) }) {
+                        Text(verbatim: "\(val)\(suffix)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(active ? AlmaTheme.primaryFg : AlmaTheme.fgMuted)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(active ? AlmaTheme.primary : AlmaTheme.muted)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(ctl.systemProxyActive ? accentMint.opacity(0.2) : cardSurface)
-                    .foregroundColor(ctl.systemProxyActive ? accentMint : .white.opacity(0.8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(ctl.systemProxyActive ? accentMint.opacity(0.5) : borderColor, lineWidth: 1))
-                    .cornerRadius(8)
+                    .buttonStyle(QuietPressStyle())
                 }
-                .buttonStyle(.plain)
-                .disabled(ctl.phase != .running && !ctl.systemProxyActive)
-
-                Button(action: { ctl.copyTerminalEnv() }) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "terminal")
-                            .font(.system(size: 11))
-                        Text("複製指令")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(cardSurface)
-                    .foregroundColor(.white.opacity(0.8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderColor, lineWidth: 1))
-                    .cornerRadius(8)
-                }
-                .buttonStyle(.plain)
             }
-
-            HStack {
-                let hostDisp = ctl.settings.allowLAN ? (primaryLANIP() ?? "0.0.0.0") : "127.0.0.1"
-                Text("SOCKS5 / HTTP：\(hostDisp):\(ctl.settings.listenPort)")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.48))
-                Spacer()
-                Button(action: { withAnimation(.easeInOut(duration: 0.15)) { ctl.showTuning.toggle() } }) {
-                    Label("調速", systemImage: "slider.horizontal.3")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(ctl.showTuning ? accentMint : .white.opacity(0.6))
-                }
-                .buttonStyle(.plain)
-                .padding(.trailing, 8)
-
-                Button(action: { withAnimation(.easeInOut(duration: 0.15)) { ctl.showLogs.toggle() } }) {
-                    Label("日誌", systemImage: "text.alignleft")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(ctl.showLogs ? accentMint : .white.opacity(0.6))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.top, 2)
         }
     }
 
-    private var tuningDrawer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private var settingsCard: some View {
+        let hostDisp = ctl.settings.allowLAN ? (primaryLANIP() ?? "0.0.0.0") : "127.0.0.1"
+        return VStack(alignment: .leading, spacing: 8) {
+            Button(action: { ctl.copyEndpoint() }) {
+                HStack {
+                    Text(verbatim: "SOCKS / HTTP  \(hostDisp):\(ctl.settings.listenPort)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(AlmaTheme.fgMuted)
+                    Spacer()
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 9))
+                        .foregroundColor(AlmaTheme.fgMuted)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(AlmaTheme.muted)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(QuietPressStyle())
+
             HStack {
                 Text("本地埠號")
                     .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.7))
+                    .foregroundColor(AlmaTheme.fgSub)
                 Spacer()
                 TextField("10808", text: $ctl.portText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(width: 76)
+                    .textFieldStyle(.plain)
+                    .multilineTextAlignment(.trailing)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(AlmaTheme.fg)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .frame(width: 68)
+                    .background(AlmaTheme.muted)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .onChange(of: ctl.portText) { v in
                         if let n = Int(v), n >= 1024 && n <= 65535 {
                             ctl.settings.listenPort = n
@@ -968,96 +1121,138 @@ struct PopoverView: View {
                     }
             }
 
-            HStack {
-                Text("並發外層連線")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.7))
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { ctl.settings.poolConnections },
-                    set: { ctl.settings.poolConnections = $0; ctl.saveSettings() }
-                )) {
-                    Text("1").tag(1)
-                    Text("2").tag(2)
-                    Text("4").tag(4)
-                    Text("8").tag(8)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 148)
+            choiceRow("並發連線", options: [1, 2, 4, 8], suffix: "", current: ctl.settings.poolConnections) { v in
+                ctl.settings.poolConnections = v
+                ctl.saveSettings()
+            }
+
+            choiceRow("單流窗口", options: [4, 8, 16], suffix: "M", current: ctl.settings.streamWindowMB) { v in
+                ctl.settings.streamWindowMB = v
+                ctl.saveSettings()
             }
 
             HStack {
-                Text("單流窗口 (BDP)")
+                Text("允許區域網 (LAN)")
                     .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.7))
+                    .foregroundColor(AlmaTheme.fgSub)
                 Spacer()
-                Picker("", selection: Binding(
-                    get: { ctl.settings.streamWindowMB },
-                    set: { ctl.settings.streamWindowMB = $0; ctl.saveSettings() }
-                )) {
-                    Text("4M").tag(4)
-                    Text("8M").tag(8)
-                    Text("16M").tag(16)
+                Toggle("", isOn: Binding(
+                    get: { ctl.settings.allowLAN },
+                    set: { ctl.settings.allowLAN = $0; ctl.saveSettings() }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(AlmaTheme.primary)
+                .controlSize(.mini)
+            }
+
+            Rectangle().fill(AlmaTheme.border).frame(height: 0.75)
+
+            HStack {
+                Button(ctl.showLogs ? "隱藏日誌" : "查看日誌") {
+                    withAnimation(.easeInOut(duration: 0.14)) { ctl.showLogs.toggle() }
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 148)
-            }
+                .buttonStyle(QuietPressStyle())
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(AlmaTheme.fgMuted)
 
-            Toggle("允許區域網連線（供手機／小火箭接駁）", isOn: Binding(
-                get: { ctl.settings.allowLAN },
-                set: { ctl.settings.allowLAN = $0; ctl.saveSettings() }
-            ))
-            .font(.system(size: 11))
-            .toggleStyle(.switch)
-            .controlSize(.mini)
+                if ctl.showLogs {
+                    Spacer()
+                    Button("複製") { ctl.copyLogs() }
+                        .buttonStyle(QuietPressStyle())
+                        .font(.system(size: 10.5))
+                        .foregroundColor(AlmaTheme.primary)
+                }
 
-            if ctl.phase == .running {
-                Button("套用並重啟隧道") { ctl.restart() }
-                    .font(.system(size: 11, weight: .medium))
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity)
-            }
-        }
-        .padding(10)
-        .background(cardSurface)
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(borderColor, lineWidth: 1))
-        .cornerRadius(10)
-    }
-
-    private var logDrawer: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(ctl.logs.suffix(40).enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.65))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                if ctl.phase == .running && !ctl.showLogs {
+                    Spacer()
+                    Button("套用並重啟") { ctl.restart() }
+                        .buttonStyle(QuietPressStyle())
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(AlmaTheme.primary)
                 }
             }
-            .padding(8)
+
+            if ctl.showLogs {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array((ctl.logs.isEmpty ? ["（暫無日誌）"] : Array(ctl.logs.suffix(30))).enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 9.2, design: .monospaced))
+                                .foregroundColor(AlmaTheme.fgMuted)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(7)
+                }
+                .frame(height: 88)
+                .background(AlmaTheme.muted)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
         }
-        .frame(height: 110)
-        .background(Color.black.opacity(0.45))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(borderColor, lineWidth: 1))
-        .cornerRadius(8)
+        .padding(11)
+        .background(AlmaTheme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
     }
 
-    private var footerBar: some View {
-        HStack {
-            Text("單檔原生 · 低記憶體")
-                .font(.system(size: 10))
-                .foregroundColor(.white.opacity(0.3))
+    private var bottomBar: some View {
+        let canProxy = (ctl.phase == .running || ctl.systemProxyActive)
+        return HStack(spacing: 6) {
+            Button(action: { ctl.setSystemProxy(!ctl.systemProxyActive) }) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(ctl.systemProxyActive ? AlmaTheme.statusOk : AlmaTheme.fgMuted.opacity(0.45))
+                        .frame(width: 5.5, height: 5.5)
+                    Text("系統代理")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundColor(ctl.systemProxyActive ? AlmaTheme.fg : AlmaTheme.fgSub)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+                .background(ctl.systemProxyActive ? AlmaTheme.primary.opacity(0.18) : AlmaTheme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            }
+            .buttonStyle(QuietPressStyle())
+            .disabled(!canProxy)
+            .opacity(canProxy ? 1.0 : 0.5)
+
+            Button(action: { ctl.copyTerminalEnv() }) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(AlmaTheme.fgSub)
+                    .frame(width: 28, height: 25)
+                    .background(AlmaTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            }
+            .buttonStyle(QuietPressStyle())
+            .help("複製終端機代理指令")
+
+            Button(action: { withAnimation(.easeInOut(duration: 0.14)) { ctl.showSettings.toggle() } }) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11))
+                    .foregroundColor(ctl.showSettings ? AlmaTheme.primary : AlmaTheme.fgSub)
+                    .frame(width: 28, height: 25)
+                    .background(ctl.showSettings ? AlmaTheme.muted : AlmaTheme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            }
+            .buttonStyle(QuietPressStyle())
+            .help("設定與日誌")
+
             Spacer()
-            Button("結束 Veil22") {
+
+            Button("結束") {
                 ctl.shutdownForQuit()
                 NSApplication.shared.terminate(nil)
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 10.5))
-            .foregroundColor(.white.opacity(0.48))
+            .buttonStyle(QuietPressStyle())
+            .font(.system(size: 11))
+            .foregroundColor(AlmaTheme.fgMuted)
         }
-        .padding(.top, 2)
     }
 }
 
@@ -1068,7 +1263,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private let controller = VeilController()
-    private var eventMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -1087,6 +1281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let pop = NSPopover()
         pop.behavior = .transient
+        // nil appearance = follow macOS Light / Dark automatically, just like Alma
         pop.contentViewController = NSHostingController(rootView: PopoverView(ctl: controller))
         popover = pop
     }
@@ -1097,17 +1292,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateMenuBarIcon(_ phase: ConnectionPhase) {
         guard let btn = statusItem.button else { return }
-        let symbol: String
-        switch phase {
-        case .running: symbol = "shield.checkered"
-        case .starting: symbol = "shield.lefthalf.filled"
-        case .stopped: symbol = "shield"
-        case .failed: symbol = "exclamationmark.shield"
-        }
-        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "Veil22")
-        img?.isTemplate = true
-        btn.image = img
-        btn.contentTintColor = (phase == .running) ? NSColor(red: 0.16, green: 0.82, blue: 0.56, alpha: 1) : nil
+        btn.image = makeMenuBarIcon(phase: phase)
+        btn.contentTintColor = nil
     }
 
     @objc private func togglePopover() {

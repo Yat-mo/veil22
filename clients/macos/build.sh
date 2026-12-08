@@ -36,6 +36,8 @@ swiftc \
   "$MAC_DIR/Veil22App.swift"
 
 cp "$MAC_DIR/Info.plist" "$OUT_APP/Contents/Info.plist"
+cp "$MAC_DIR/AppIcon.icns" "$OUT_APP/Contents/Resources/AppIcon.icns"
+cp "$MAC_DIR/emblem.png" "$OUT_APP/Contents/Resources/emblem.png"
 printf 'APPL????' > "$OUT_APP/Contents/PkgInfo"
 
 echo "==> Ad-hoc signing Veil22.app..."

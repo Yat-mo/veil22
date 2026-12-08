@@ -38,6 +38,7 @@ public class VeilVpnService extends VpnService {
 
     // Lightweight volatile state read by MainActivity.
     public static volatile boolean running = false;
+    public static volatile boolean starting = false;
     public static volatile boolean activeVpnMode = false;
     public static volatile String activeNodeName = "";
     public static volatile String lastError = "";
@@ -86,12 +87,14 @@ public class VeilVpnService extends VpnService {
 
     private void startEngine(boolean wantVpn) {
         stopEngine();
+        starting = true;
         lastError = "";
         logBuffer.clear();
 
         NodeStore store = new NodeStore(this);
         NodeStore.Node node = store.getSelectedNode();
         if (node == null || node.uri.isEmpty()) {
+            starting = false;
             lastError = "請先匯入一個 veil22:// 節點";
             stopSelf();
             return;
@@ -99,6 +102,7 @@ public class VeilVpnService extends VpnService {
 
         File bin = new File(getApplicationInfo().nativeLibraryDir, "libveil22.so");
         if (!bin.exists()) {
+            starting = false;
             lastError = "找不到內嵌引擎 libveil22.so";
             stopSelf();
             return;
@@ -185,6 +189,7 @@ public class VeilVpnService extends VpnService {
             ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             engineProc = pb.start();
+            starting = false;
             running = true;
             appendLog("已啟動 " + node.name + " (" + (wantVpn ? "全局 VPN" : "本地代理 " + listenHost + ":" + port) + ")");
 
@@ -237,6 +242,7 @@ public class VeilVpnService extends VpnService {
     }
 
     private void stopEngine() {
+        starting = false;
         running = false;
         statsPort = 0;
         statsToken = "";
