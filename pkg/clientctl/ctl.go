@@ -4,17 +4,23 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"veil22/pkg/addr"
 	"veil22/pkg/mux"
+	"veil22/pkg/router"
 	"veil22/pkg/stats"
 )
 
-const maxLogLines = 80
+const maxLogLines = 120
 
 // LogRing keeps the latest N sanitized log lines in memory for GUI inspection.
 type LogRing struct {
@@ -24,7 +30,7 @@ type LogRing struct {
 
 func (l *LogRing) Add(line string) {
 	line = strings.TrimSpace(line)
-	if line == "" {
+	if line == "" || strings.Contains(line, "veil22://") {
 		return
 	}
 	l.mu.Lock()
@@ -35,6 +41,12 @@ func (l *LogRing) Add(line string) {
 		return
 	}
 	l.lines = append(l.lines, line)
+}
+
+func (l *LogRing) Clear() {
+	l.mu.Lock()
+	l.lines = l.lines[:0]
+	l.mu.Unlock()
 }
 
 func (l *LogRing) Snapshot() []string {
@@ -61,26 +73,51 @@ type Meta struct {
 
 type StatusResponse struct {
 	Meta
-	Running       bool     `json:"running"`
-	UptimeSec     int64    `json:"uptime_sec"`
-	Sessions      int      `json:"sessions"`
-	ActiveStreams int      `json:"active_streams"`
-	PingMs        int64    `json:"ping_ms"`
-	TxBytes       uint64   `json:"tx_bytes"`
-	RxBytes       uint64   `json:"rx_bytes"`
-	TxRateBps     float64  `json:"tx_rate_bps"`
-	RxRateBps     float64  `json:"rx_rate_bps"`
-	ActiveConns   int64    `json:"active_conns"`
-	TotalConns    uint64   `json:"total_conns"`
-	Logs          []string `json:"logs,omitempty"`
+	Running         bool           `json:"running"`
+	UptimeSec       int64          `json:"uptime_sec"`
+	Sessions        int            `json:"sessions"`
+	ActiveStreams   int            `json:"active_streams"`
+	PingMs          int64          `json:"ping_ms"`
+	TxBytes         uint64         `json:"tx_bytes"`
+	RxBytes         uint64         `json:"rx_bytes"`
+	TxRateBps       float64        `json:"tx_rate_bps"`
+	RxRateBps       float64        `json:"rx_rate_bps"`
+	ActiveConns     int64          `json:"active_conns"`
+	TotalConns      uint64         `json:"total_conns"`
+	RouteMode       string         `json:"route_mode"`
+	DirectConns     uint64         `json:"direct_conns"`
+	ProxyConns      uint64         `json:"proxy_conns"`
+	RejectConns     uint64         `json:"reject_conns"`
+	TCPConns        uint64         `json:"tcp_conns"`
+	UDPConns        uint64         `json:"udp_conns"`
+	MemBytes        uint64         `json:"mem_bytes"`
+	CNIPv4Ranges    int            `json:"cn_ipv4_ranges"`
+	CNIPv6Ranges    int            `json:"cn_ipv6_ranges"`
+	CNDomainCount   int            `json:"cn_domain_count"`
+	CustomRuleCount int            `json:"custom_rule_count"`
+	RuleOptions     router.Options `json:"rule_options"`
+	Logs            []string       `json:"logs,omitempty"`
 }
 
-// Server serves loopback-only JSON status & ping endpoints for native GUI frontends.
+type IPCheckResult struct {
+	OK          bool   `json:"ok"`
+	IP          string `json:"ip,omitempty"`
+	Country     string `json:"country,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	City        string `json:"city,omitempty"`
+	Org         string `json:"org,omitempty"`
+	Source      string `json:"source,omitempty"`
+	LatencyMs   int64  `json:"latency_ms,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// Server serves loopback-only JSON control, routing, inspection & ping endpoints for native GUIs.
 // Credentials/PSKs are NEVER exposed.
 type Server struct {
 	meta    Meta
 	pool    *mux.Pool
 	counter *stats.Counter
+	router  *router.Router
 	logs    *LogRing
 	token   string
 	started time.Time
@@ -89,7 +126,7 @@ type Server struct {
 	ln      net.Listener
 }
 
-func Start(listenAddr, token string, meta Meta, pool *mux.Pool, counter *stats.Counter, logs *LogRing, onStop func()) (*Server, error) {
+func Start(listenAddr, token string, meta Meta, pool *mux.Pool, counter *stats.Counter, rt *router.Router, logs *LogRing, onStop func()) (*Server, error) {
 	host, _, err := net.SplitHostPort(listenAddr)
 	if err != nil {
 		return nil, err
@@ -105,6 +142,7 @@ func Start(listenAddr, token string, meta Meta, pool *mux.Pool, counter *stats.C
 		meta:    meta,
 		pool:    pool,
 		counter: counter,
+		router:  rt,
 		logs:    logs,
 		token:   token,
 		started: time.Now(),
@@ -114,6 +152,12 @@ func Start(listenAddr, token string, meta Meta, pool *mux.Pool, counter *stats.C
 	hm := http.NewServeMux()
 	hm.HandleFunc("/status", s.auth(s.handleStatus))
 	hm.HandleFunc("/ping", s.auth(s.handlePing))
+	hm.HandleFunc("/route", s.auth(s.handleRoute))
+	hm.HandleFunc("/rules", s.auth(s.handleRules))
+	hm.HandleFunc("/rules/test", s.auth(s.handleRuleTest))
+	hm.HandleFunc("/connections", s.auth(s.handleConnections))
+	hm.HandleFunc("/logs", s.auth(s.handleLogs))
+	hm.HandleFunc("/check-ip", s.auth(s.handleCheckIP))
 	hm.HandleFunc("/stop", s.auth(s.handleStop))
 	s.httpSrv = &http.Server{
 		Handler:           hm,
@@ -151,24 +195,210 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	snap := s.counter.Snapshot()
+	directCnt, proxyCnt, rejectCnt, tcpCnt, udpCnt := s.router.CountsDetailed()
+	v4Cnt, v6Cnt := router.TableStats()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
 	resp := StatusResponse{
-		Meta:          s.meta,
-		Running:       true,
-		UptimeSec:     int64(time.Since(s.started).Seconds()),
-		Sessions:      s.pool.SessionCount(),
-		ActiveStreams: s.pool.ActiveStreams(),
-		PingMs:        s.pool.LastPingMs(),
-		TxBytes:       snap.TxBytes,
-		RxBytes:       snap.RxBytes,
-		TxRateBps:     snap.TxRateBps,
-		RxRateBps:     snap.RxRateBps,
-		ActiveConns:   snap.ActiveConns,
-		TotalConns:    snap.TotalConns,
+		Meta:            s.meta,
+		Running:         true,
+		UptimeSec:       int64(time.Since(s.started).Seconds()),
+		Sessions:        s.pool.SessionCount(),
+		ActiveStreams:   s.pool.ActiveStreams(),
+		PingMs:          s.pool.LastPingMs(),
+		TxBytes:         snap.TxBytes,
+		RxBytes:         snap.RxBytes,
+		TxRateBps:       snap.TxRateBps,
+		RxRateBps:       snap.RxRateBps,
+		ActiveConns:     snap.ActiveConns,
+		TotalConns:      snap.TotalConns,
+		RouteMode:       s.router.Mode().String(),
+		DirectConns:     directCnt,
+		ProxyConns:      proxyCnt,
+		RejectConns:     rejectCnt,
+		TCPConns:        tcpCnt,
+		UDPConns:        udpCnt,
+		MemBytes:        ms.HeapInuse + ms.StackInuse,
+		CNIPv4Ranges:    v4Cnt,
+		CNIPv6Ranges:    v6Cnt,
+		CNDomainCount:   router.DomainStats(),
+		CustomRuleCount: s.router.CustomRuleCount(),
+		RuleOptions:     s.router.Options(),
 	}
 	if r.URL.Query().Get("logs") == "1" && s.logs != nil {
 		resp.Logs = s.logs.Snapshot()
 	}
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "route_mode": s.router.Mode().String()})
+		return
+	}
+	rawMode := strings.TrimSpace(r.URL.Query().Get("mode"))
+	if rawMode == "" && r.Body != nil {
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawMode = body.Mode
+	}
+	if rawMode == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "missing mode (global|rule|direct)"})
+		return
+	}
+	m, err := router.ParseMode(rawMode)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if s.router != nil {
+		s.router.SetMode(m)
+	}
+	if s.logs != nil {
+		s.logs.Add(time.Now().Format("15:04:05") + " [route] switched to " + m.String())
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "route_mode": m.String()})
+}
+
+func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
+	v4Cnt, v6Cnt := router.TableStats()
+	if r.Method == http.MethodGet {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                true,
+			"route_mode":        s.router.Mode().String(),
+			"cn_ipv4_ranges":    v4Cnt,
+			"cn_ipv6_ranges":    v6Cnt,
+			"cn_domain_count":   router.DomainStats(),
+			"custom_rule_count": s.router.CustomRuleCount(),
+			"direct_dns":        s.router.DirectDNSServers(),
+			"options":           s.router.Options(),
+		})
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 512*1024))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	opts := s.router.Options()
+	if err := json.Unmarshal(body, &opts); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if s.router != nil {
+		s.router.SetOptions(opts)
+	}
+	if s.logs != nil {
+		s.logs.Add(time.Now().Format("15:04:05") + " [rules] reloaded (custom=" + strconv.Itoa(s.router.CustomRuleCount()) +
+			" quic_block=" + strconv.FormatBool(opts.BlockQUIC) +
+			" adblock=" + strconv.FormatBool(opts.AdBlock) + ")")
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":                true,
+		"custom_rule_count": s.router.CustomRuleCount(),
+		"options":           s.router.Options(),
+	})
+}
+
+func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimSpace(r.URL.Query().Get("target"))
+	if raw == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "missing target"})
+		return
+	}
+	proto := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("proto")))
+	if proto != "udp" {
+		proto = "tcp"
+	}
+	port := uint16(443)
+	if ps := strings.TrimSpace(r.URL.Query().Get("port")); ps != "" {
+		if n, err := strconv.Atoi(ps); err == nil && n > 0 && n <= 65535 {
+			port = uint16(n)
+		}
+	}
+	host := raw
+	if strings.Contains(host, "://") {
+		if u, err := url.Parse(host); err == nil && u.Host != "" {
+			host = u.Host
+		}
+	}
+	host = strings.Split(host, "/")[0]
+	var target addr.Addr
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		parsed, perr := addr.Parse(host)
+		if perr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": perr.Error()})
+			return
+		}
+		target = parsed
+	} else {
+		parsed, perr := addr.Parse(net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(int(port))))
+		if perr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": perr.Error()})
+			return
+		}
+		target = parsed
+	}
+	dec := s.router.Decide(proto, target)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":     true,
+		"mode":   s.router.Mode().String(),
+		"target": target.String(),
+		"proto":  proto,
+		"action": dec.Action.String(),
+		"rule":   dec.Rule,
+	})
+}
+
+func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete {
+		s.router.ClearConnections()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		return
+	}
+	recs := s.router.RecentConnections()
+	if recs == nil {
+		recs = []router.ConnRecord{}
+	}
+	directCnt, proxyCnt, rejectCnt, tcpCnt, udpCnt := s.router.CountsDetailed()
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":           true,
+		"direct_conns": directCnt,
+		"proxy_conns":  proxyCnt,
+		"reject_conns": rejectCnt,
+		"tcp_conns":    tcpCnt,
+		"udp_conns":    udpCnt,
+		"items":        recs,
+	})
+}
+
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodDelete && s.logs != nil {
+		s.logs.Clear()
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		return
+	}
+	var lines []string
+	if s.logs != nil {
+		lines = s.logs.Snapshot()
+	}
+	if lines == nil {
+		lines = []string{}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "logs": lines})
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -185,6 +415,196 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		ms = 1
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ping_ms": ms})
+}
+
+// handleCheckIP checks the active outbound IP through the local MixedServer listener
+// using Bettbox's endpoint cascade (ip-api.com -> get.geojs.io -> ip.sb/cdn-cgi/trace).
+func (s *Server) handleCheckIP(w http.ResponseWriter, r *http.Request) {
+	proxyAddr := s.localProxyURL()
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext:       (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
+	}
+	if proxyAddr != nil {
+		transport.Proxy = http.ProxyURL(proxyAddr)
+	}
+	defer transport.CloseIdleConnections()
+
+	cli := &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Second,
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 9*time.Second)
+	defer cancel()
+
+	// Source 1: ip-api.com (rich country/city/ISP in Chinese, matches Bettbox request.dart)
+	if res, ok := probeIPAPI(ctx, cli, "http://ip-api.com/json/?lang=zh-CN"); ok {
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+	// Source 2: get.geojs.io (HTTPS fallback, matches Bettbox request.dart)
+	if res, ok := probeGeoJS(ctx, cli, "https://get.geojs.io/v1/ip/geo.json"); ok {
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+	// Source 3: Cloudflare trace via ip.sb (matches Bettbox request.dart)
+	if res, ok := probeCFTrace(ctx, cli, "https://ip.sb/cdn-cgi/trace"); ok {
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+
+	w.WriteHeader(http.StatusBadGateway)
+	_ = json.NewEncoder(w).Encode(IPCheckResult{OK: false, Error: "檢測逾時或網路不可達"})
+}
+
+func (s *Server) localProxyURL() *url.URL {
+	if s.meta.Listen == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(s.meta.Listen)
+	if err != nil || port == "" {
+		return nil
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	u, _ := url.Parse("http://" + net.JoinHostPort(host, port))
+	return u
+}
+
+func probeIPAPI(ctx context.Context, cli *http.Client, endpoint string) (IPCheckResult, bool) {
+	t0 := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return IPCheckResult{}, false
+	}
+	req.Header.Set("User-Agent", "Veil22/1.2")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return IPCheckResult{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return IPCheckResult{}, false
+	}
+	var payload struct {
+		Status      string `json:"status"`
+		Query       string `json:"query"`
+		Country     string `json:"country"`
+		CountryCode string `json:"countryCode"`
+		City        string `json:"city"`
+		ISP         string `json:"isp"`
+		Org         string `json:"org"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32*1024)).Decode(&payload); err != nil {
+		return IPCheckResult{}, false
+	}
+	if payload.Query == "" || (payload.Status != "" && payload.Status != "success") {
+		return IPCheckResult{}, false
+	}
+	org := payload.Org
+	if org == "" {
+		org = payload.ISP
+	}
+	return IPCheckResult{
+		OK:          true,
+		IP:          payload.Query,
+		Country:     payload.Country,
+		CountryCode: strings.ToUpper(payload.CountryCode),
+		City:        payload.City,
+		Org:         org,
+		Source:      "ip-api",
+		LatencyMs:   time.Since(t0).Milliseconds(),
+	}, true
+}
+
+func probeGeoJS(ctx context.Context, cli *http.Client, endpoint string) (IPCheckResult, bool) {
+	t0 := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return IPCheckResult{}, false
+	}
+	req.Header.Set("User-Agent", "Veil22/1.2")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return IPCheckResult{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return IPCheckResult{}, false
+	}
+	var payload struct {
+		IP          string `json:"ip"`
+		Country     string `json:"country"`
+		CountryCode string `json:"country_code"`
+		City        string `json:"city"`
+		Org         string `json:"organization_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32*1024)).Decode(&payload); err != nil {
+		return IPCheckResult{}, false
+	}
+	if payload.IP == "" {
+		return IPCheckResult{}, false
+	}
+	return IPCheckResult{
+		OK:          true,
+		IP:          payload.IP,
+		Country:     payload.Country,
+		CountryCode: strings.ToUpper(payload.CountryCode),
+		City:        payload.City,
+		Org:         payload.Org,
+		Source:      "geojs",
+		LatencyMs:   time.Since(t0).Milliseconds(),
+	}, true
+}
+
+func probeCFTrace(ctx context.Context, cli *http.Client, endpoint string) (IPCheckResult, bool) {
+	t0 := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return IPCheckResult{}, false
+	}
+	req.Header.Set("User-Agent", "Veil22/1.2")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return IPCheckResult{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return IPCheckResult{}, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024))
+	if err != nil {
+		return IPCheckResult{}, false
+	}
+	var ip, loc, colo string
+	for _, line := range strings.Split(string(raw), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "ip":
+			ip = v
+		case "loc":
+			loc = strings.ToUpper(v)
+		case "colo":
+			colo = v
+		}
+	}
+	if ip == "" {
+		return IPCheckResult{}, false
+	}
+	return IPCheckResult{
+		OK:          true,
+		IP:          ip,
+		Country:     loc,
+		CountryCode: loc,
+		City:        colo,
+		Source:      "ip.sb",
+		LatencyMs:   time.Since(t0).Milliseconds(),
+	}, true
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {

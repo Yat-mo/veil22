@@ -17,6 +17,7 @@ import (
 	"veil22/pkg/addr"
 	"veil22/pkg/mux"
 	"veil22/pkg/platform"
+	"veil22/pkg/router"
 	"veil22/pkg/stats"
 )
 
@@ -33,8 +34,11 @@ const (
 	cmdUDPAssoc   = 0x03
 	repSuccess    = 0x00
 	repFailure    = 0x01
+	repNotAllowed = 0x02
 	repCmdUnsup   = 0x07
 )
+
+var errRuleRejected = errors.New("blocked by routing rule")
 
 type Dialer interface {
 	OpenTCP(ctx context.Context, target addr.Addr, earlyData []byte) (*mux.Stream, error)
@@ -45,10 +49,33 @@ type Dialer interface {
 // (CONNECT + plain HTTP proxy) on a single TCP listen address.
 type MixedServer struct {
 	Dialer      Dialer
+	Router      *router.Router
 	DialTimeout time.Duration
 	UDPTimeout  time.Duration
 	Stats       *stats.Counter
 	OnError     func(error)
+}
+
+func (s *MixedServer) dialTCP(ctx context.Context, target addr.Addr) (net.Conn, error) {
+	dec := router.Decision{Action: router.ActionProxy, Label: "proxy", Rule: "GLOBAL"}
+	if s.Router != nil {
+		dec = s.Router.Decide("tcp", target)
+		s.Router.RecordEvent("tcp", target.String(), dec)
+	}
+	switch dec.Action {
+	case router.ActionReject:
+		return nil, errRuleRejected
+	case router.ActionDirect:
+		d := net.Dialer{Timeout: s.DialTimeout}
+		out, err := d.DialContext(ctx, "tcp", target.String())
+		if err != nil {
+			return nil, err
+		}
+		platform.TuneTCP(out)
+		return out, nil
+	default:
+		return s.Dialer.OpenTCP(ctx, target, nil)
+	}
 }
 
 func (s *MixedServer) Serve(ln net.Listener) error {
@@ -132,10 +159,17 @@ func (s *MixedServer) handleSOCKS5(c net.Conn, br *bufio.Reader) error {
 	switch req[1] {
 	case cmdConnect:
 		ctx, cancel := context.WithTimeout(context.Background(), s.DialTimeout)
-		stream, derr := s.Dialer.OpenTCP(ctx, target, nil)
+		stream, derr := s.dialTCP(ctx, target)
 		cancel()
 		if derr != nil {
-			writeSOCKS5Reply(c, repFailure, addr.Addr{IP: netip.IPv4Unspecified(), Port: 0})
+			rep := byte(repFailure)
+			if errors.Is(derr, errRuleRejected) {
+				rep = repNotAllowed
+			}
+			writeSOCKS5Reply(c, rep, addr.Addr{IP: netip.IPv4Unspecified(), Port: 0})
+			if errors.Is(derr, errRuleRejected) {
+				return nil
+			}
 			return derr
 		}
 		defer stream.Close()
@@ -165,15 +199,6 @@ func (s *MixedServer) handleSOCKS5UDP(tcpConn net.Conn, br *bufio.Reader, target
 	}
 	defer udpLn.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), s.DialTimeout)
-	stream, err := s.Dialer.OpenUDP(ctx, target)
-	cancel()
-	if err != nil {
-		writeSOCKS5Reply(tcpConn, repFailure, addr.Addr{IP: netip.IPv4Unspecified(), Port: 0})
-		return err
-	}
-	defer stream.Close()
-
 	bindAddr := addr.FromUDPAddr(udpLn.LocalAddr().(*net.UDPAddr))
 	if err := writeSOCKS5Reply(tcpConn, repSuccess, bindAddr); err != nil {
 		return err
@@ -182,44 +207,182 @@ func (s *MixedServer) handleSOCKS5UDP(tcpConn net.Conn, br *bufio.Reader, target
 	var (
 		clientAddrMu sync.RWMutex
 		clientAddr   *net.UDPAddr
-		done         = make(chan struct{})
+
+		outMu       sync.Mutex
+		closed      bool
+		proxyStream *mux.Stream
+		directConn  *net.UDPConn
+		proxyInitMu sync.Mutex
+		directInitM sync.Mutex
 	)
-	defer close(done)
+
+	sendReply := func(src addr.Addr, payload []byte, to *net.UDPAddr) {
+		if to == nil {
+			clientAddrMu.RLock()
+			to = clientAddr
+			clientAddrMu.RUnlock()
+		}
+		if to == nil {
+			return
+		}
+		ab, merr := src.Marshal()
+		if merr != nil {
+			return
+		}
+		pkt := make([]byte, 3+len(ab)+len(payload))
+		copy(pkt[3:], ab)
+		copy(pkt[3+len(ab):], payload)
+		_, _ = udpLn.WriteToUDP(pkt, to)
+	}
+
+	closeAll := func() {
+		outMu.Lock()
+		closed = true
+		ps := proxyStream
+		dc := directConn
+		outMu.Unlock()
+		_ = udpLn.Close()
+		if ps != nil {
+			_ = ps.Close()
+		}
+		if dc != nil {
+			_ = dc.Close()
+		}
+	}
+	defer closeAll()
+
+	getProxyStream := func() (*mux.Stream, error) {
+		outMu.Lock()
+		if closed {
+			outMu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if proxyStream != nil {
+			ps := proxyStream
+			outMu.Unlock()
+			return ps, nil
+		}
+		outMu.Unlock()
+
+		proxyInitMu.Lock()
+		defer proxyInitMu.Unlock()
+
+		outMu.Lock()
+		if closed {
+			outMu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if proxyStream != nil {
+			ps := proxyStream
+			outMu.Unlock()
+			return ps, nil
+		}
+		outMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), s.DialTimeout)
+		ps, derr := s.Dialer.OpenUDP(ctx, target)
+		cancel()
+		if derr != nil {
+			return nil, derr
+		}
+		outMu.Lock()
+		if closed {
+			outMu.Unlock()
+			_ = ps.Close()
+			return nil, net.ErrClosed
+		}
+		proxyStream = ps
+		outMu.Unlock()
+
+		// Remote proxy -> local UDP client
+		go func(st *mux.Stream) {
+			for {
+				src, payload, rerr := st.ReadDatagram()
+				if rerr != nil {
+					outMu.Lock()
+					if proxyStream == st {
+						proxyStream = nil
+					}
+					outMu.Unlock()
+					_ = st.Close()
+					return
+				}
+				sendReply(src, payload, nil)
+			}
+		}(ps)
+		return ps, nil
+	}
+
+	getDirectUDP := func() (*net.UDPConn, error) {
+		outMu.Lock()
+		if closed {
+			outMu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if directConn != nil {
+			dc := directConn
+			outMu.Unlock()
+			return dc, nil
+		}
+		outMu.Unlock()
+
+		directInitM.Lock()
+		defer directInitM.Unlock()
+
+		outMu.Lock()
+		if closed {
+			outMu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if directConn != nil {
+			dc := directConn
+			outMu.Unlock()
+			return dc, nil
+		}
+		outMu.Unlock()
+
+		dc, derr := net.ListenUDP("udp", nil)
+		if derr != nil {
+			return nil, derr
+		}
+		outMu.Lock()
+		if closed {
+			outMu.Unlock()
+			_ = dc.Close()
+			return nil, net.ErrClosed
+		}
+		directConn = dc
+		outMu.Unlock()
+
+		// Remote direct -> local UDP client
+		go func(pc *net.UDPConn) {
+			rbuf := make([]byte, 65535)
+			for {
+				_ = pc.SetReadDeadline(time.Now().Add(s.UDPTimeout))
+				n, raddr, rerr := pc.ReadFromUDP(rbuf)
+				if rerr != nil {
+					outMu.Lock()
+					if directConn == pc {
+						directConn = nil
+					}
+					outMu.Unlock()
+					_ = pc.Close()
+					return
+				}
+				sendReply(addr.FromUDPAddr(raddr), rbuf[:n], nil)
+			}
+		}(dc)
+		return dc, nil
+	}
 
 	// Close UDP association when control TCP connection closes (RFC 1928 §7).
 	go func() {
 		_, _ = io.Copy(io.Discard, br)
-		_ = udpLn.Close()
-		_ = stream.Close()
+		closeAll()
 	}()
 
-	// Remote -> local UDP client
-	go func() {
-		for {
-			src, payload, rerr := stream.ReadDatagram()
-			if rerr != nil {
-				_ = udpLn.Close()
-				return
-			}
-			clientAddrMu.RLock()
-			ca := clientAddr
-			clientAddrMu.RUnlock()
-			if ca == nil {
-				continue
-			}
-			ab, merr := src.Marshal()
-			if merr != nil {
-				continue
-			}
-			pkt := make([]byte, 3+len(ab)+len(payload))
-			// RSV(2)=0, FRAG(1)=0
-			copy(pkt[3:], ab)
-			copy(pkt[3+len(ab):], payload)
-			_, _ = udpLn.WriteToUDP(pkt, ca)
-		}
-	}()
-
-	// Local UDP client -> remote
+	// Local UDP client -> proxy or direct (with Split-DNS for CN domains in rule mode)
+	dnsSem := make(chan struct{}, 32)
 	buf := make([]byte, 65535)
 	for {
 		_ = udpLn.SetReadDeadline(time.Now().Add(s.UDPTimeout))
@@ -234,12 +397,116 @@ func (s *MixedServer) handleSOCKS5UDP(tcpConn net.Conn, br *bufio.Reader, target
 		if derr != nil {
 			continue
 		}
+		payload := buf[3+consumed : n]
+
 		clientAddrMu.Lock()
 		clientAddr = srcAddr
 		clientAddrMu.Unlock()
 
-		if werr := stream.WriteDatagram(dst, buf[3+consumed:n]); werr != nil {
-			return nil
+		if s.Router != nil {
+			mode := s.Router.Mode()
+			// Split-DNS & AdBlock NXDOMAIN for UDP:53 queries.
+			if dst.Port == 53 && (mode == router.ModeRule || mode == router.ModeDirect) {
+				if qname, ok := router.ExtractDNSQueryName(payload); ok {
+					dec := s.Router.DecideDomain(qname)
+					if dec.Action == router.ActionReject {
+						s.Router.RecordEvent("dns", qname, dec)
+						if nx, ok2 := router.BuildDNSNXDomain(payload); ok2 {
+							sendReply(dst, nx, srcAddr)
+						}
+						continue
+					}
+					if dec.Action == router.ActionDirect {
+						cacheAns := (mode == router.ModeRule)
+						select {
+						case dnsSem <- struct{}{}:
+							qCopy := make([]byte, len(payload))
+							copy(qCopy, payload)
+							dstCopy := dst
+							cliCopy := srcAddr
+							s.Router.RecordEvent("dns", qname, dec)
+							go func() {
+								defer func() { <-dnsSem }()
+								qctx, qcancel := context.WithTimeout(context.Background(), 3*time.Second)
+								resp, qerr := s.Router.QueryDirectDNSOpts(qctx, qCopy, cacheAns)
+								qcancel()
+								if qerr == nil && len(resp) >= 12 {
+									// Stamp original queried dst (e.g. 1.1.1.1:53) so client/tun2socks matches 5-tuple.
+									sendReply(dstCopy, resp, cliCopy)
+									return
+								}
+								// In rule mode, fall back cleanly to proxy if local DNS fails transiently.
+								if mode == router.ModeRule {
+									if ps, perr := getProxyStream(); perr == nil {
+										_ = ps.WriteDatagram(dstCopy, qCopy)
+									}
+								}
+							}()
+							continue
+						default:
+						}
+					}
+				}
+			} else if dst.Port != 53 {
+				dec := s.Router.Decide("udp", dst)
+				if dec.Action == router.ActionReject {
+					s.Router.RecordEvent("udp", dst.String(), dec)
+					continue
+				}
+				if dec.Action == router.ActionDirect {
+					dc, derr := getDirectUDP()
+					if derr == nil {
+						var udpDst *net.UDPAddr
+						if dst.Domain != "" {
+							resolved, rerr := net.ResolveUDPAddr("udp", dst.String())
+							if rerr != nil {
+								continue
+							}
+							udpDst = resolved
+						} else {
+							udpDst = &net.UDPAddr{IP: dst.IP.AsSlice(), Port: int(dst.Port)}
+						}
+						s.Router.RecordEvent("udp", dst.String(), dec)
+						_, _ = dc.WriteToUDP(payload, udpDst)
+						continue
+					}
+					if mode == router.ModeDirect {
+						continue
+					}
+				}
+			}
+		}
+
+		ps, perr := getProxyStream()
+		if perr != nil {
+			if s.OnError != nil {
+				s.OnError(perr)
+			}
+			continue
+		}
+		if s.Router != nil {
+			netTag := "udp"
+			tgt := dst.String()
+			ruleTag := "MATCH"
+			if s.Router.Mode() == router.ModeGlobal {
+				ruleTag = "GLOBAL"
+			}
+			if dst.Port == 53 {
+				netTag = "dns"
+				if qname, ok := router.ExtractDNSQueryName(payload); ok {
+					tgt = qname
+					ruleTag = s.Router.DecideDomain(qname).Rule
+				}
+			}
+			s.Router.RecordEvent(netTag, tgt, router.Decision{Action: router.ActionProxy, Label: "proxy", Rule: ruleTag})
+		}
+		if werr := ps.WriteDatagram(dst, payload); werr != nil {
+			outMu.Lock()
+			if proxyStream == ps {
+				proxyStream = nil
+			}
+			outMu.Unlock()
+			_ = ps.Close()
 		}
 	}
 }
@@ -281,9 +548,13 @@ func (s *MixedServer) handleHTTP(c net.Conn, br *bufio.Reader) error {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), s.DialTimeout)
-	stream, err := s.Dialer.OpenTCP(ctx, target, nil)
+	stream, err := s.dialTCP(ctx, target)
 	cancel()
 	if err != nil {
+		if errors.Is(err, errRuleRejected) {
+			_, _ = c.Write([]byte("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
+			return nil
+		}
 		_, _ = c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"))
 		return err
 	}

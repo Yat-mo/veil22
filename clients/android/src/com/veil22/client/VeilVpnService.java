@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
@@ -16,6 +17,7 @@ import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
+import android.service.quicksettings.TileService;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -26,17 +28,19 @@ import java.net.ServerSocket;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public class VeilVpnService extends VpnService {
     public static final String ACTION_START = "com.veil22.client.START";
     public static final String ACTION_STOP = "com.veil22.client.STOP";
+    public static final String ACTION_REFRESH_NOTIF = "com.veil22.client.REFRESH_NOTIF";
     public static final String EXTRA_VPN_MODE = "vpn_mode";
 
     private static final String CHANNEL_ID = "veil22_tunnel";
     private static final int NOTIF_ID = 2201;
 
-    // Lightweight volatile state read by MainActivity.
+    // Lightweight volatile state read by MainActivity & VeilTileService.
     public static volatile boolean running = false;
     public static volatile boolean starting = false;
     public static volatile boolean activeVpnMode = false;
@@ -55,8 +59,16 @@ public class VeilVpnService extends VpnService {
         line = line.trim();
         if (line.isEmpty() || line.contains("veil22://")) return; // never leak URI secrets
         logBuffer.add(line);
-        while (logBuffer.size() > 100) {
+        while (logBuffer.size() > 120) {
             logBuffer.remove(0);
+        }
+    }
+
+    public static void requestTileSync(Context ctx) {
+        try {
+            TileService.requestListeningState(ctx.getApplicationContext(),
+                    new ComponentName(ctx.getApplicationContext(), VeilTileService.class));
+        } catch (Exception ignored) {
         }
     }
 
@@ -66,6 +78,16 @@ public class VeilVpnService extends VpnService {
             stopEngine();
             stopSelf();
             return START_NOT_STICKY;
+        }
+        if (intent != null && ACTION_REFRESH_NOTIF.equals(intent.getAction())) {
+            if (running) {
+                NodeStore st = new NodeStore(this);
+                String rl = NodeStore.routeModeShort(st.getRouteMode());
+                updateNotification((activeVpnMode ? "VPN " : "代理 :" + st.getListenPort() + " ")
+                        + rl + " · " + activeNodeName);
+                requestTileSync(this);
+            }
+            return START_STICKY;
         }
         boolean wantVpn = intent == null || intent.getBooleanExtra(EXTRA_VPN_MODE, true);
         startEngine(wantVpn);
@@ -90,12 +112,14 @@ public class VeilVpnService extends VpnService {
         starting = true;
         lastError = "";
         logBuffer.clear();
+        requestTileSync(this);
 
         NodeStore store = new NodeStore(this);
         NodeStore.Node node = store.getSelectedNode();
         if (node == null || node.uri.isEmpty()) {
             starting = false;
             lastError = "請先匯入一個 veil22:// 節點";
+            requestTileSync(this);
             stopSelf();
             return;
         }
@@ -104,12 +128,14 @@ public class VeilVpnService extends VpnService {
         if (!bin.exists()) {
             starting = false;
             lastError = "找不到內嵌引擎 libveil22.so";
+            requestTileSync(this);
             stopSelf();
             return;
         }
 
         // Capture system DNS BEFORE establishing VpnService so domain-based VPS hosts resolve cleanly.
         String bootstrapDns = discoverSystemDns();
+        File rulesFile = store.writeRulesFile();
 
         activeNodeName = node.name;
         activeVpnMode = wantVpn;
@@ -136,8 +162,37 @@ public class VeilVpnService extends VpnService {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     b.setMetered(false);
                 }
-                // Crucial: exclude our own UID (including child libveil22.so) to prevent routing loops!
-                b.addDisallowedApplication(getPackageName());
+
+                // Per-App Proxy (Bettbox access.dart style), ALWAYS excluding own UID to prevent loop!
+                String selfPkg = getPackageName();
+                String perMode = store.getPerAppMode();
+                Set<String> perPkgs = store.getPerAppPackages();
+                if ("only".equals(perMode) && !perPkgs.isEmpty()) {
+                    int allowed = 0;
+                    for (String pkg : perPkgs) {
+                        if (selfPkg.equals(pkg)) continue;
+                        try {
+                            b.addAllowedApplication(pkg);
+                            allowed++;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    if (allowed == 0) {
+                        b.addDisallowedApplication(selfPkg);
+                    }
+                } else {
+                    b.addDisallowedApplication(selfPkg);
+                    if ("bypass".equals(perMode) && !perPkgs.isEmpty()) {
+                        for (String pkg : perPkgs) {
+                            if (selfPkg.equals(pkg)) continue;
+                            try {
+                                b.addDisallowedApplication(pkg);
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                }
+
                 vpnInterface = b.establish();
                 if (vpnInterface == null) {
                     lastError = "未取得系統 VPN 權限";
@@ -170,6 +225,13 @@ public class VeilVpnService extends VpnService {
         cmd.add(String.valueOf(store.getPoolConns()));
         cmd.add("-win-kb");
         cmd.add(String.valueOf(store.getStreamWinMB() * 1024));
+        String routeMode = store.getRouteMode();
+        cmd.add("-route");
+        cmd.add(routeMode);
+        if (rulesFile != null && rulesFile.exists()) {
+            cmd.add("-rules");
+            cmd.add(rulesFile.getAbsolutePath());
+        }
         cmd.add("-stats");
         cmd.add("127.0.0.1:" + sPort);
         cmd.add("-token");
@@ -191,9 +253,10 @@ public class VeilVpnService extends VpnService {
             engineProc = pb.start();
             starting = false;
             running = true;
-            appendLog("已啟動 " + node.name + " (" + (wantVpn ? "全局 VPN" : "本地代理 " + listenHost + ":" + port) + ")");
-
-            updateNotification((wantVpn ? "VPN 已連線 · " : "代理運行中 :" + port + " · ") + node.name);
+            String routeLabel = NodeStore.routeModeShort(routeMode);
+            appendLog("已啟動 " + node.name + " (" + (wantVpn ? "VPN" : "代理 " + listenHost + ":" + port) + " · " + routeLabel + ")");
+            updateNotification((wantVpn ? "VPN " : "代理 :" + port + " ") + routeLabel + " · " + node.name);
+            requestTileSync(this);
 
             final java.lang.Process pRef = engineProc;
             new Thread(() -> {
@@ -229,7 +292,6 @@ public class VeilVpnService extends VpnService {
             cli.setFileDescriptorsForSend(new FileDescriptor[]{fd});
             cli.getOutputStream().write(1);
             cli.getOutputStream().flush();
-            // Wait briefly for Go side 'K' ack before closing transport socket.
             cli.setSoTimeout(3000);
             try { cli.getInputStream().read(); } catch (Exception ignored) {}
             cli.close();
@@ -273,6 +335,7 @@ public class VeilVpnService extends VpnService {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Exception ignored) {
         }
+        requestTileSync(this);
     }
 
     private String discoverSystemDns() {

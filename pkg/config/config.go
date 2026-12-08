@@ -12,6 +12,7 @@ import (
 
 	vcrypto "veil22/pkg/crypto"
 	"veil22/pkg/padding"
+	"veil22/pkg/router"
 	"veil22/pkg/transport"
 )
 
@@ -48,7 +49,10 @@ type ServerConfig struct {
 type ClientConfig struct {
 	Listen               string `json:"listen"`
 	Server               string `json:"server"`
-	Mode                 string `json:"mode"` // phantom-tls (default) | direct-aead
+	Mode                 string          `json:"mode"`                 // phantom-tls (default) | direct-aead
+	RouteMode            string          `json:"route_mode,omitempty"` // global (default) | rule | direct
+	RulesPath            string          `json:"rules_path,omitempty"` // optional JSON options or Clash/Bettbox rule file
+	RuleOptions          *router.Options `json:"rule_options,omitempty"`
 	ServerPublicKey      string `json:"server_public_key"`
 	IdentityPSK          string `json:"identity_psk,omitempty"` // defaults to user_psk for single-user
 	UserPSK              string `json:"user_psk"`

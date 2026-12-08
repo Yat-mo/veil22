@@ -25,12 +25,13 @@ import (
 	"veil22/pkg/padding"
 	"veil22/pkg/platform"
 	"veil22/pkg/socks5"
+	"veil22/pkg/router"
 	"veil22/pkg/stats"
 	"veil22/pkg/tlsrecord"
 	"veil22/pkg/transport"
 )
 
-const version = "1.1.1"
+const version = "1.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -246,12 +247,16 @@ func runClient(args []string) {
 	connsOverride := fs.Int("conns", 0, "Override parallel outer connections (1-16)")
 	winKBOverride := fs.Int("win-kb", 0, "Override per-stream flow-control window in KiB (default 8192)")
 	dnsServers := fs.String("dns", "", "Comma-separated bootstrap DNS servers (auto-used on Android)")
+	routeOverride := fs.String("route", "", "Routing mode: global (proxy all), rule (split CN/LAN), or direct")
+	rulesPath := fs.String("rules", "", "Optional path to JSON router options or Clash/Bettbox rules file")
 	tunSocket := fs.String("tun-socket", "", "Optional Unix socket receiving Android VpnService TUN fd")
 	tunMTU := fs.Int("tun-mtu", 1500, "TUN MTU when -tun-socket is used")
 	_ = fs.Parse(args)
 
+	var dnsList []string
 	if *dnsServers != "" {
-		platform.ConfigureDNS(strings.Split(*dnsServers, ","))
+		dnsList = strings.Split(*dnsServers, ",")
+		platform.ConfigureDNS(dnsList)
 	} else {
 		platform.ConfigureDNS(nil)
 	}
@@ -281,6 +286,31 @@ func runClient(args []string) {
 	if *winKBOverride > 0 {
 		cc.StreamWindowKB = *winKBOverride
 	}
+	routeStr := cc.RouteMode
+	if *routeOverride != "" {
+		routeStr = *routeOverride
+	}
+	routeMode, rerr := router.ParseMode(routeStr)
+	if rerr != nil {
+		log.Fatalf("invalid -route: %v", rerr)
+	}
+	ruleOpts := router.DefaultOptions()
+	if cc.RuleOptions != nil {
+		ruleOpts = *cc.RuleOptions
+	}
+	rp := cc.RulesPath
+	if *rulesPath != "" {
+		rp = *rulesPath
+	}
+	if rp != "" {
+		loaded, lerr := router.LoadOptionsFile(rp)
+		if lerr != nil {
+			log.Printf("[rules] warning: load %s failed (%v); using defaults", rp, lerr)
+		} else {
+			ruleOpts = loaded
+		}
+	}
+	rt := router.NewWithOptions(routeMode, dnsList, ruleOpts)
 
 	pub, iPSK, uPSK, cid, sc, err := cc.ParseKeys()
 	if err != nil {
@@ -423,7 +453,7 @@ func runClient(args []string) {
 			PoolConnections: poolConns,
 			StreamWindowKB:  streamWinKB,
 			TunActive:       tunActive,
-		}, pool, counter, logRing, stop)
+		}, pool, counter, rt, logRing, stop)
 		if cerr != nil {
 			log.Fatalf("start stats API %s: %v", *statsAddr, cerr)
 		}
@@ -431,11 +461,13 @@ func runClient(args []string) {
 		emitLog("[stats] http://%s/status", ctlSrv.Addr())
 	}
 
-	emitLog("veil22 client %s listening on %s -> %s (mode=%s sni=%s cipher=%s pq=%v conns=%d win=%dKiB)",
-		version, ln.Addr(), cc.Server, cc.Mode, cc.SNI, cid, enablePQ, poolConns, streamWinKB)
+	cnV4Cnt, cnV6Cnt := router.TableStats()
+	emitLog("veil22 client %s listening on %s -> %s (mode=%s route=%s cn_v4=%d cn_v6=%d sni=%s cipher=%s pq=%v conns=%d win=%dKiB)",
+		version, ln.Addr(), cc.Server, cc.Mode, rt.Mode(), cnV4Cnt, cnV6Cnt, cc.SNI, cid, enablePQ, poolConns, streamWinKB)
 
 	srv := &socks5.MixedServer{
 		Dialer: pool,
+		Router: rt,
 		Stats:  counter,
 		OnError: func(err error) {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {

@@ -15,6 +15,7 @@
 7. **雙傳輸模式**：
    - `phantom-tls`（預設）：中國大陸直連穿越 GFW 使用。
    - `direct-aead`（可選）：無 TLS SNI，供專線 / IX / CNIX 內地中繼前置使用，附 SS-2022 單次讀取與統一 `FIN+drain` / `RST` 關閉策略。
+8. **內建分流路由（v1.2.0，`global` / `rule` / `direct`）**：`pkg/router/` 內嵌 APNIC 中國大陸 IPv4/IPv6 全量段與常見大陸域名表；`rule` 模式下私網、大陸域名/IP 與可選的大陸服務組（Apple / Microsoft / 遊戲平台 / Synology）直連，海外及未知目標的 TCP / UDP / DNS 全部走加密隧道；大陸域名 DNS 查詢改以直連 DNS 解析並快取答案，避免 DNS 污染；可選 QUIC 封鎖與廣告域名 NXDOMAIN；支援自訂規則與本機控制 API `POST /route` 免重連熱切換。
 
 ## 主流協議對比
 
@@ -125,9 +126,10 @@ go build -o veil22 ./cmd/veil22
 - `pkg/mux/` — 7B 幀多路復用、信用窗口流控、自動棘輪 `rekey`、LIFO 空閒會話池
 - `pkg/padding/` — 聲明式雙向動態填充與內層 TLS 握手包拆分
 - `pkg/socks5/` — 本地 SOCKS5（`CONNECT` + `UDP ASSOCIATE`）+ HTTP 雙協議入站與服務端轉發
+- `pkg/router/` — 分流路由：內嵌 APNIC 中國大陸 IP 段、大陸域名表、直連 DNS 快取、自訂規則（`gen_cnip.py` 可重新產生資料表）
 - `pkg/config/` — JSON 配置與 `veil22://` URI 編解碼（支援 `conns=` 並發參數）
 - `pkg/platform/` — `TCP_NODELAY` 調優、Android DNS 回退解析與系統 CA 池載入
-- `pkg/stats/`、`pkg/clientctl/` — 原子速率計數與本機回環 Bearer 認證 JSON 控制 API
+- `pkg/stats/`、`pkg/clientctl/` — 原子速率計數與本機回環 Bearer 認證 JSON 控制 API（`/status`、`/route`、`/rules`、`/connections`、`/logs`、`/check-ip`）
 - `clients/macos/` — 原生 SwiftUI 選單列客戶端原始碼與 `build.sh`
 - `clients/android/` — 原生 Android APK（Java + `VpnService` + `aapt2`/`d8`/`apksigner` `build.sh`）
 - `dist/` — 已編譯與簽章的 `Veil22.app` 與 `veil22-android-arm64.apk`

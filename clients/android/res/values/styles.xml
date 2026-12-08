@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:colorPrimary">#7299A0</item>
-        <item name="android:colorPrimaryDark">#F8FAFC</item>
-        <item name="android:colorAccent">#7299A0</item>
-        <item name="android:windowBackground">#F8FAFC</item>
+    <!-- DeviceDefault = the platform's own Material You widgets on Android 12+ (switches, dialogs, pickers). -->
+    <style name="AppTheme" parent="android:Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:colorPrimary">#006972</item>
+        <item name="android:colorAccent">#006972</item>
+        <item name="android:windowBackground">#F5FAFB</item>
         <item name="android:statusBarColor">#00000000</item>
         <item name="android:navigationBarColor">#00000000</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:colorControlHighlight">#1F7299A0</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
 </resources>

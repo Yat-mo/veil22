@@ -24,7 +24,7 @@ mkdir -p "$OUT_APP/Contents/MacOS" "$OUT_APP/Contents/Resources"
 )
 chmod +x "$OUT_APP/Contents/Resources/veil22"
 
-echo "==> Compiling native SwiftUI menu-bar app ($SWIFT_TARGET)..."
+echo "==> Compiling native SwiftUI app (main window + menu-bar, $SWIFT_TARGET)..."
 swiftc \
   -O \
   -parse-as-library \
@@ -32,7 +32,12 @@ swiftc \
   -framework AppKit \
   -framework SwiftUI \
   -framework Security \
+  -framework UniformTypeIdentifiers \
   -o "$OUT_APP/Contents/MacOS/Veil22" \
+  "$MAC_DIR/ThemeAndModels.swift" \
+  "$MAC_DIR/Controller.swift" \
+  "$MAC_DIR/Components.swift" \
+  "$MAC_DIR/MainWindowView.swift" \
   "$MAC_DIR/Veil22App.swift"
 
 cp "$MAC_DIR/Info.plist" "$OUT_APP/Contents/Info.plist"
