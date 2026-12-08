@@ -1,0 +1,24 @@
+{
+  "listen": "0.0.0.0:443",
+  "mode": "phantom-tls",
+  "private_key": "REPLACE_WITH_VEIL22_KEYGEN_PRIVATE_KEY",
+  "identity_psk": "REPLACE_WITH_VEIL22_KEYGEN_IDENTITY_PSK",
+  "users": [
+    {
+      "name": "alice",
+      "psk": "REPLACE_WITH_USER_PSK_OR_DELETE_USERS_ARRAY_FOR_SINGLE_USER"
+    }
+  ],
+  "server_names": [
+    "www.microsoft.com"
+  ],
+  "decoy": "www.microsoft.com:443",
+  "padding": "default",
+  "inner_tls_shaping": true,
+  "bulk_record_jitter": false,
+  "max_time_diff_sec": 30,
+  "nst_grace_ms": 120,
+  "max_streams": 64,
+  "stream_window_kb": 8192,
+  "block_udp_443": false
+}

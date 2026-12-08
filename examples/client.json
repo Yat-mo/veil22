@@ -1,0 +1,22 @@
+{
+  "listen": "127.0.0.1:1080",
+  "server": "YOUR_SERVER_IP:443",
+  "mode": "phantom-tls",
+  "server_public_key": "REPLACE_WITH_VEIL22_KEYGEN_PUBLIC_KEY",
+  "identity_psk": "REPLACE_WITH_VEIL22_KEYGEN_IDENTITY_PSK",
+  "user_psk": "REPLACE_WITH_USER_PSK",
+  "sni": "www.microsoft.com",
+  "fingerprint": "chrome",
+  "cipher": "aes-256-gcm",
+  "pq": true,
+  "padding": "default",
+  "spider_path": "/",
+  "inner_tls_shaping": true,
+  "bulk_record_jitter": false,
+  "pool_connections": 2,
+  "stream_window_kb": 8192,
+  "max_streams_per_session": 64,
+  "min_idle_sessions": 1,
+  "idle_timeout_sec": 120,
+  "keepalive_sec": 25
+}

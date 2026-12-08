@@ -1,0 +1,22 @@
+# Compiled deliverables (distributed via GitHub Releases)
+/dist/
+/veil22
+/veil22-*
+*.apk
+*.idsig
+*.app/
+
+# Local runtime configs containing secrets (keep examples/*.json tracked)
+/server.json
+/client.json
+*.uri
+*.key
+*.keystore
+*.log
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
