@@ -52,8 +52,15 @@ func Parse(hostPort string) (Addr, error) {
 }
 
 func FromUDPAddr(u *net.UDPAddr) Addr {
+	if u == nil {
+		return Addr{}
+	}
 	ip, _ := netip.AddrFromSlice(u.IP)
-	return Addr{IP: ip.Unmap(), Port: uint16(u.Port)}
+	var port uint16
+	if u.Port >= 0 && u.Port <= 65535 {
+		port = uint16(u.Port)
+	}
+	return Addr{IP: ip.Unmap(), Port: port}
 }
 
 func (a Addr) String() string {
@@ -70,23 +77,21 @@ func (a Addr) EncodedLen() int {
 	if a.Domain != "" {
 		return 1 + 1 + len(a.Domain) + 2
 	}
-	if a.IP.Is4() {
+	if a.IP.Unmap().Is4() {
 		return 1 + 4 + 2
 	}
 	return 1 + 16 + 2
 }
 
-func (a Addr) Marshal() ([]byte, error) {
+// AppendTo appends the wire-encoded SOCKS5 address to dst without allocating if cap permits.
+func (a Addr) AppendTo(dst []byte) ([]byte, error) {
 	if a.Domain != "" {
 		if len(a.Domain) > 255 {
 			return nil, ErrDomainTooLong
 		}
-		buf := make([]byte, 1+1+len(a.Domain)+2)
-		buf[0] = AtypDomain
-		buf[1] = byte(len(a.Domain))
-		copy(buf[2:], a.Domain)
-		binary.BigEndian.PutUint16(buf[2+len(a.Domain):], a.Port)
-		return buf, nil
+		dst = append(dst, AtypDomain, byte(len(a.Domain)))
+		dst = append(dst, a.Domain...)
+		return binary.BigEndian.AppendUint16(dst, a.Port), nil
 	}
 	if !a.IP.IsValid() {
 		return nil, ErrInvalidAtyp
@@ -94,18 +99,17 @@ func (a Addr) Marshal() ([]byte, error) {
 	ip := a.IP.Unmap()
 	if ip.Is4() {
 		b4 := ip.As4()
-		buf := make([]byte, 1+4+2)
-		buf[0] = AtypIPv4
-		copy(buf[1:5], b4[:])
-		binary.BigEndian.PutUint16(buf[5:7], a.Port)
-		return buf, nil
+		dst = append(dst, AtypIPv4, b4[0], b4[1], b4[2], b4[3])
+		return binary.BigEndian.AppendUint16(dst, a.Port), nil
 	}
 	b16 := ip.As16()
-	buf := make([]byte, 1+16+2)
-	buf[0] = AtypIPv6
-	copy(buf[1:17], b16[:])
-	binary.BigEndian.PutUint16(buf[17:19], a.Port)
-	return buf, nil
+	dst = append(dst, AtypIPv6)
+	dst = append(dst, b16[:]...)
+	return binary.BigEndian.AppendUint16(dst, a.Port), nil
+}
+
+func (a Addr) Marshal() ([]byte, error) {
+	return a.AppendTo(make([]byte, 0, a.EncodedLen()))
 }
 
 // Decode parses a SOCKS5 address from b and returns the address and consumed byte count.
@@ -186,11 +190,11 @@ func ReadFrom(r io.Reader) (Addr, error) {
 		if dLen == 0 {
 			return Addr{}, ErrEmptyDomain
 		}
-		buf := make([]byte, dLen+2)
-		if _, err := io.ReadFull(r, buf); err != nil {
+		var buf [257]byte
+		if _, err := io.ReadFull(r, buf[:dLen+2]); err != nil {
 			return Addr{}, err
 		}
-		return Addr{Domain: string(buf[:dLen]), Port: binary.BigEndian.Uint16(buf[dLen:])}, nil
+		return Addr{Domain: string(buf[:dLen]), Port: binary.BigEndian.Uint16(buf[dLen : dLen+2])}, nil
 	default:
 		return Addr{}, fmt.Errorf("%w: 0x%02x", ErrInvalidAtyp, atyp[0])
 	}

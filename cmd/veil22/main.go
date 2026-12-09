@@ -31,7 +31,7 @@ import (
 	"veil22/pkg/transport"
 )
 
-const version = "1.2.0"
+const version = "1.2.1"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -192,13 +192,10 @@ func runServer(args []string) {
 				return
 			}
 			log.Printf("accept error: %v", err)
+			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-			_ = tc.SetKeepAlive(true)
-			_ = tc.SetKeepAlivePeriod(30 * time.Second)
-		}
+		platform.TuneTCP(conn)
 		go func(c net.Conn) {
 			var (
 				rc   *transport.RecordConn
@@ -261,12 +258,20 @@ func runClient(args []string) {
 		platform.ConfigureDNS(nil)
 	}
 
+	uriVal := *uriStr
+	if uriVal == "" {
+		uriVal = os.Getenv("VEIL22_URI")
+	}
+	tokenVal := *statsToken
+	if tokenVal == "" {
+		tokenVal = os.Getenv("VEIL22_STATS_TOKEN")
+	}
 	var (
 		cc  *config.ClientConfig
 		err error
 	)
-	if *uriStr != "" {
-		cc, err = config.ParseURI(*uriStr)
+	if uriVal != "" {
+		cc, err = config.ParseURI(uriVal)
 	} else {
 		path := *cfgPath
 		if path == "" {
@@ -276,6 +281,9 @@ func runClient(args []string) {
 	}
 	if err != nil {
 		log.Fatalf("load client config: %v", err)
+	}
+	if cc.Mode != config.ModePhantomTLS && cc.Mode != config.ModeDirectAEAD {
+		log.Fatalf("unsupported client mode %q (want %s or %s)", cc.Mode, config.ModePhantomTLS, config.ModeDirectAEAD)
 	}
 	if *listenOverride != "" {
 		cc.Listen = *listenOverride
@@ -424,8 +432,13 @@ func runClient(args []string) {
 
 	tunActive := false
 	if *tunSocket != "" {
-		_, port, _ := net.SplitHostPort(ln.Addr().String())
-		socksLoopback := "127.0.0.1:" + port
+		lHost, port, _ := net.SplitHostPort(ln.Addr().String())
+		if lHost == "" || lHost == "0.0.0.0" {
+			lHost = "127.0.0.1"
+		} else if lHost == "::" {
+			lHost = "::1"
+		}
+		socksLoopback := net.JoinHostPort(lHost, port)
 		stopTun, terr := startTunFromSocket(*tunSocket, socksLoopback, *tunMTU)
 		if terr != nil {
 			emitLog("[tun-err] %v", terr)
@@ -441,7 +454,7 @@ func runClient(args []string) {
 		if fp == "" {
 			fp = "chrome"
 		}
-		ctlSrv, cerr := clientctl.Start(*statsAddr, *statsToken, clientctl.Meta{
+		ctlSrv, cerr := clientctl.Start(*statsAddr, tokenVal, clientctl.Meta{
 			Version:         version,
 			Mode:            cc.Mode,
 			Listen:          ln.Addr().String(),

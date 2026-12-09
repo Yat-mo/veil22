@@ -1,5 +1,4 @@
 import AppKit
-import Foundation
 import Security
 import SwiftUI
 
@@ -19,29 +18,26 @@ enum AlmaTheme {
         return Color(nsColor: ns)
     }
 
-    // Alma (:root light / [data-theme="dark"] One Dark)
-    static let bg          = dynamic(light: (248, 250, 252), dark: (40, 44, 52))     // #F8FAFC / #282C34
-    static let rail        = dynamic(light: (241, 245, 249), dark: (33, 37, 43))     // #F1F5F9 / #21252B
-    static let card        = dynamic(light: (255, 255, 255), dark: (33, 37, 43))     // #FFFFFF / #21252B
-    static let cardAlt     = dynamic(light: (248, 250, 252), dark: (44, 49, 58))     // #F8FAFC / #2C313A
-    static let muted       = dynamic(light: (241, 245, 249), dark: (54, 60, 72))     // #F1F5F9 / #363C48
-    static let secondary   = dynamic(light: (226, 232, 240), dark: (62, 68, 81))     // #E2E8F0 / #3E4451
-    static let border      = dynamic(light: (226, 232, 240), dark: (62, 68, 81))     // #E2E8F0 / #3E4451
+    static let bg          = dynamic(light: (248, 250, 252), dark: (40, 44, 52))
+    static let rail        = dynamic(light: (241, 245, 249), dark: (33, 37, 43))
+    static let card        = dynamic(light: (255, 255, 255), dark: (33, 37, 43))
+    static let muted       = dynamic(light: (241, 245, 249), dark: (54, 60, 72))
+    static let border      = dynamic(light: (226, 232, 240), dark: (62, 68, 81))
     static let borderSoft  = dynamic(light: (235, 240, 245), dark: (52, 57, 68))
 
-    static let fg          = dynamic(light: (26, 26, 26),    dark: (220, 223, 228))  // #1A1A1A / #DCDFE4
-    static let fgSub       = dynamic(light: (30, 41, 59),    dark: (180, 186, 198))  // #1E293B / #B4BAC6
-    static let fgMuted     = dynamic(light: (100, 116, 139), dark: (139, 146, 164))  // #64748B / #8B92A4
+    static let fg          = dynamic(light: (26, 26, 26),    dark: (220, 223, 228))
+    static let fgSub       = dynamic(light: (30, 41, 59),    dark: (180, 186, 198))
+    static let fgMuted     = dynamic(light: (100, 116, 139), dark: (139, 146, 164))
 
-    static let primary     = dynamic(light: (114, 153, 160), dark: (97, 175, 239))   // #7299A0 / #61AFEF
-    static let primaryFg   = dynamic(light: (248, 250, 252), dark: (12, 17, 26))     // #F8FAFC / #0C111A
+    static let primary     = dynamic(light: (114, 153, 160), dark: (97, 175, 239))
+    static let primaryFg   = dynamic(light: (248, 250, 252), dark: (12, 17, 26))
     static let primarySoft = dynamic(light: (114, 153, 160), dark: (97, 175, 239), alpha: 0.14)
     static let primaryRing = dynamic(light: (114, 153, 160), dark: (97, 175, 239), alpha: 0.34)
-    static let chartAlt    = dynamic(light: (162, 187, 192), dark: (132, 154, 178))  // Secondary donut slice
+    static let chartAlt    = dynamic(light: (162, 187, 192), dark: (132, 154, 178))
 
-    static let statusOk    = dynamic(light: (61, 158, 160),  dark: (152, 195, 121))  // #3D9EA0 / #98C379
-    static let warn        = dynamic(light: (184, 137, 31),  dark: (229, 192, 123))  // #B8891F / #E5C07B
-    static let danger      = dynamic(light: (196, 92, 92),   dark: (224, 108, 117))  // #C45C5C / #E06C75
+    static let statusOk    = dynamic(light: (61, 158, 160),  dark: (152, 195, 121))
+    static let warn        = dynamic(light: (184, 137, 31),  dark: (229, 192, 123))
+    static let danger      = dynamic(light: (196, 92, 92),   dark: (224, 108, 117))
     static let watermark   = dynamic(light: (30, 41, 59),    dark: (220, 223, 228), alpha: 0.045)
 }
 
@@ -65,12 +61,7 @@ let cachedEmblemImage: NSImage? = loadEmblemNSImage()
 // MARK: - Navigation & Enums
 
 enum NavTab: String, CaseIterable, Identifiable {
-    case dashboard
-    case proxies
-    case rules
-    case connections
-    case logs
-    case settings
+    case dashboard, proxies, rules, connections, logs, settings
 
     var id: String { rawValue }
 
@@ -109,37 +100,79 @@ enum NavTab: String, CaseIterable, Identifiable {
 }
 
 enum ConnectionPhase: Equatable {
-    case stopped
-    case starting
-    case running
-    case failed(String)
+    case stopped, starting, running, failed(String)
+
+    var dotColor: Color {
+        switch self {
+        case .running:  return AlmaTheme.statusOk
+        case .starting: return AlmaTheme.warn
+        case .stopped:  return AlmaTheme.fgMuted.opacity(0.48)
+        case .failed:   return AlmaTheme.danger
+        }
+    }
 }
 
 // MARK: - Bettbox Preset Constants
 
 let bettboxDefaultBypassDomains: [String] = [
-    "*.jd.com",
-    "*.360buyimg.com",
-    "*.zhihu.com",
-    "*.zhimg.com",
-    "*.qq.com",
-    "localhost",
-    "127.0.0.1",
-    "[::1]",
-    "*.local",
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
+    "*.jd.com", "*.360buyimg.com", "*.zhihu.com", "*.zhimg.com", "*.qq.com",
+    "localhost", "127.0.0.1", "[::1]", "*.local",
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
 ]
 
-let bettboxPresetTestURLs: [(String, String)] = [
-    ("Gstatic", "https://www.gstatic.com/generate_204"),
-    ("Cloudflare", "https://cp.cloudflare.com/generate_204"),
-    ("Apple", "https://www.apple.com/library/test/success.html"),
-    ("Google CN", "https://g.cn/generate_204"),
-]
+// MARK: - Shared Helpers
 
-// MARK: - Data Models (100% backward compatible with v1.1.x settings.json)
+func nonEmptyLines(_ raw: String, dropComments: Bool = false) -> [String] {
+    raw.replacingOccurrences(of: "\r\n", with: "\n")
+        .components(separatedBy: .newlines)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty && (!dropComments || !$0.hasPrefix("#")) }
+}
+
+func isValidIPAddress(_ s: String) -> Bool {
+    var v4 = in_addr()
+    var v6 = in6_addr()
+    return s.withCString { c in
+        inet_pton(AF_INET, c, &v4) == 1 || inet_pton(AF_INET6, c, &v6) == 1
+    }
+}
+
+/// Atomically write sensitive JSON with mode 0600 from creation (zero 0644 TOCTOU window).
+func writePrivateAtomically(_ data: Data, to url: URL) throws {
+    let dir = url.deletingLastPathComponent()
+    let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+    let fd = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    var writeErr: Int32 = 0
+    data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var off = 0
+        while off < raw.count {
+            let n = write(fd, base.advanced(by: off), raw.count - off)
+            if n < 0 {
+                if errno == EINTR { continue }
+                writeErr = errno
+                break
+            }
+            off += n
+        }
+    }
+    _ = fchmod(fd, 0o600)
+    close(fd)
+    if writeErr != 0 {
+        unlink(tmp.path)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeErr))
+    }
+    if rename(tmp.path, url.path) != 0 {
+        let e = errno
+        unlink(tmp.path)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(e))
+    }
+}
+
+// MARK: - Data Models (backward compatible with v1.1.x settings.json & Android backups)
 
 struct NodeProfile: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
@@ -155,56 +188,63 @@ struct NodeProfile: Identifiable, Codable, Equatable {
         if server.hasPrefix("["), let end = server.firstIndex(of: "]") {
             return String(server[server.index(after: server.startIndex)..<end])
         }
-        return server.components(separatedBy: ":").first ?? server
+        if let first = server.firstIndex(of: ":"), let last = server.lastIndex(of: ":") {
+            if first != last { return server } // bare IPv6 without port
+            return String(server[..<first])
+        }
+        return server
     }
 
     var portOnly: Int {
+        let portStr: Substring?
         if server.hasPrefix("["), let end = server.range(of: "]:") {
-            return Int(server[end.upperBound...]) ?? 443
+            portStr = server[end.upperBound...]
+        } else if let first = server.firstIndex(of: ":"), let last = server.lastIndex(of: ":"), first == last {
+            portStr = server[server.index(after: first)...]
+        } else {
+            portStr = nil
         }
-        let parts = server.components(separatedBy: ":")
-        return parts.count >= 2 ? (Int(parts.last ?? "") ?? 443) : 443
+        if let s = portStr, let p = Int(s), (1...65535).contains(p) { return p }
+        return 443
     }
 
-    var regionFlag: String {
-        detectRegionFlag(name)
-    }
-
-    var shortModeLabel: String {
-        mode == "direct-aead" ? "AEAD" : "Phantom"
-    }
+    var regionFlag: String { detectRegionFlag(name) }
+    var shortModeLabel: String { mode == "direct-aead" ? "AEAD" : "Phantom" }
 
     static func parse(uri raw: String, fallbackName: String? = nil) -> NodeProfile? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let comps = URLComponents(string: trimmed),
-              comps.scheme == "veil22",
+              comps.scheme?.lowercased() == "veil22",
               let host = comps.host, !host.isEmpty,
-              let user = comps.user, !user.isEmpty else {
+              let user = comps.user, !user.isEmpty,
+              let port = comps.port, (1...65535).contains(port) else {
             return nil
         }
-        let port = comps.port ?? 443
+        let q = Dictionary(
+            (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") },
+            uniquingKeysWith: { _, last in last }
+        )
+        let rawMode = (q["mode"]?.isEmpty == false ? q["mode"]! : "phantom-tls").lowercased()
+        guard rawMode == "phantom-tls" || rawMode == "direct-aead" else { return nil }
         let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
-        let server = "\(formattedHost):\(port)"
-        let q = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
-        let frag = comps.fragment?.removingPercentEncoding?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = (frag?.isEmpty == false ? frag! : nil) ?? fallbackName ?? host
+        // URLComponents.fragment is already percent-decoded; do not decode a second time.
+        let frag = comps.fragment?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fb = fallbackName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (frag?.isEmpty == false ? frag! : nil) ?? (fb?.isEmpty == false ? fb! : nil) ?? host
+        let pqStr = (q["pq"] ?? "").lowercased()
         return NodeProfile(
             name: title,
             uri: trimmed,
-            server: server,
+            server: "\(formattedHost):\(port)",
             sni: q["sni"] ?? "",
-            mode: (q["mode"]?.isEmpty == false ? q["mode"]! : "phantom-tls"),
+            mode: rawMode,
             cipher: (q["cipher"]?.isEmpty == false ? q["cipher"]! : "aes-256-gcm"),
-            pq: q["pq"] != "0"
+            pq: pqStr != "0" && pqStr != "false"
         )
     }
 
     static func parseBatch(_ raw: String, customName: String? = nil) -> [NodeProfile] {
-        let lines = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.hasPrefix("veil22://") }
+        let lines = nonEmptyLines(raw).filter { $0.lowercased().hasPrefix("veil22://") }
         if lines.count == 1, var one = parse(uri: lines[0], fallbackName: customName) {
             if let cn = customName?.trimmingCharacters(in: .whitespacesAndNewlines), !cn.isEmpty {
                 one.name = cn
@@ -221,7 +261,7 @@ struct RuleOptionsConfig: Codable, Equatable {
     var games_cn_direct: Bool = true
     var synology_direct: Bool = true
     var bypass_private: Bool = true
-    var block_quic: Bool = true      // Matches Bettbox managed.js default ('禁用内核QUIC流量': true)
+    var block_quic: Bool = true
     var adblock: Bool = false
     var custom_rules: [String] = []
     var direct_dns: [String] = ["223.5.5.5", "119.29.29.29"]
@@ -251,62 +291,61 @@ struct StoredSettings: Codable {
     var poolConnections: Int = 2
     var streamWindowMB: Int = 8
     var autoSetSystemProxy: Bool = false
-    var routeMode: String = "rule" // "rule" | "global" | "direct"
-    var themeMode: String = "system" // "system" | "light" | "dark"
+    var routeMode: String = "rule"
+    var themeMode: String = "system"
     var ipMasked: Bool = false
-    var testURL: String = "https://www.gstatic.com/generate_204"
     var ruleOptions: RuleOptionsConfig = RuleOptionsConfig()
     var bypassDomains: [String] = bettboxDefaultBypassDomains
+
+    private enum AndroidKeys: String, CodingKey {
+        case listen_port, allow_lan, pool_conns, stream_win_mb
+        case route_mode, theme_mode, ip_masked, rule_options
+    }
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let a = try decoder.container(keyedBy: AndroidKeys.self)
         profiles = try c.decodeIfPresent([NodeProfile].self, forKey: .profiles) ?? []
         selectedID = try c.decodeIfPresent(UUID.self, forKey: .selectedID)
-        listenPort = try c.decodeIfPresent(Int.self, forKey: .listenPort) ?? 10808
-        allowLAN = try c.decodeIfPresent(Bool.self, forKey: .allowLAN) ?? false
-        poolConnections = try c.decodeIfPresent(Int.self, forKey: .poolConnections) ?? 2
-        streamWindowMB = try c.decodeIfPresent(Int.self, forKey: .streamWindowMB) ?? 8
+        let rawPort = try c.decodeIfPresent(Int.self, forKey: .listenPort)
+            ?? a.decodeIfPresent(Int.self, forKey: .listen_port) ?? 10808
+        listenPort = max(1024, min(65535, rawPort))
+        allowLAN = try c.decodeIfPresent(Bool.self, forKey: .allowLAN)
+            ?? a.decodeIfPresent(Bool.self, forKey: .allow_lan) ?? false
+        let rawConns = try c.decodeIfPresent(Int.self, forKey: .poolConnections)
+            ?? a.decodeIfPresent(Int.self, forKey: .pool_conns) ?? 2
+        poolConnections = max(1, min(16, rawConns))
+        let rawWin = try c.decodeIfPresent(Int.self, forKey: .streamWindowMB)
+            ?? a.decodeIfPresent(Int.self, forKey: .stream_win_mb) ?? 8
+        streamWindowMB = max(1, min(64, rawWin))
         autoSetSystemProxy = try c.decodeIfPresent(Bool.self, forKey: .autoSetSystemProxy) ?? false
-        let rm = try c.decodeIfPresent(String.self, forKey: .routeMode) ?? "rule"
+        let rm = try c.decodeIfPresent(String.self, forKey: .routeMode)
+            ?? a.decodeIfPresent(String.self, forKey: .route_mode) ?? "rule"
         routeMode = (rm == "global" || rm == "direct") ? rm : "rule"
-        let tm = try c.decodeIfPresent(String.self, forKey: .themeMode) ?? "system"
+        let tm = try c.decodeIfPresent(String.self, forKey: .themeMode)
+            ?? a.decodeIfPresent(String.self, forKey: .theme_mode) ?? "system"
         themeMode = (tm == "light" || tm == "dark") ? tm : "system"
-        ipMasked = try c.decodeIfPresent(Bool.self, forKey: .ipMasked) ?? false
-        testURL = try c.decodeIfPresent(String.self, forKey: .testURL) ?? "https://www.gstatic.com/generate_204"
-        ruleOptions = try c.decodeIfPresent(RuleOptionsConfig.self, forKey: .ruleOptions) ?? RuleOptionsConfig()
+        ipMasked = try c.decodeIfPresent(Bool.self, forKey: .ipMasked)
+            ?? a.decodeIfPresent(Bool.self, forKey: .ip_masked) ?? false
+        ruleOptions = try c.decodeIfPresent(RuleOptionsConfig.self, forKey: .ruleOptions)
+            ?? a.decodeIfPresent(RuleOptionsConfig.self, forKey: .rule_options) ?? RuleOptionsConfig()
         bypassDomains = try c.decodeIfPresent([String].self, forKey: .bypassDomains) ?? bettboxDefaultBypassDomains
     }
 }
 
-struct EngineStatus: Decodable {
-    let running: Bool
-    let version: String
-    let mode: String
-    let listen: String
-    let server: String
-    let sni: String
-    let cipher: String
-    let pq: Bool
-    let pool_connections: Int
-    let stream_window_kb: Int
+struct EngineStatus: Decodable, Equatable {
     let uptime_sec: Int64
-    let sessions: Int
-    let active_streams: Int
     let ping_ms: Int64
     let tx_bytes: UInt64
     let rx_bytes: UInt64
     let tx_rate_bps: Double
     let rx_rate_bps: Double
     let active_conns: Int64
-    let total_conns: UInt64
-    let route_mode: String?
     let direct_conns: UInt64?
     let proxy_conns: UInt64?
     let reject_conns: UInt64?
-    let tcp_conns: UInt64?
-    let udp_conns: UInt64?
     let mem_bytes: UInt64?
     let cn_ipv4_ranges: Int?
     let cn_ipv6_ranges: Int?
@@ -325,26 +364,18 @@ struct ConnRecord: Identifiable, Decodable, Equatable {
 }
 
 struct ConnectionsReply: Decodable {
-    let ok: Bool
-    let direct_conns: UInt64?
-    let proxy_conns: UInt64?
-    let reject_conns: UInt64?
-    let tcp_conns: UInt64?
-    let udp_conns: UInt64?
     let items: [ConnRecord]
 }
 
 struct PingReply: Decodable {
     let ok: Bool
     let ping_ms: Int64?
-    let error: String?
 }
 
 struct RuleTestReply: Decodable, Equatable {
     let ok: Bool
     let mode: String?
     let target: String?
-    let proto: String?
     let action: String?
     let rule: String?
     let error: String?
@@ -357,18 +388,17 @@ struct IPCheckReply: Decodable, Equatable {
     let country_code: String?
     let city: String?
     let org: String?
-    let source: String?
-    let latency_ms: Int64?
     let error: String?
 }
 
 // MARK: - Formatting & Region Helpers
 
 func formatRate(_ bps: Double) -> String {
-    let v = max(0, bps)
+    let v = bps.isFinite ? max(0, bps) : 0
     if v < 1024 { return String(format: "%.0f B/s", v) }
     if v < 1024 * 1024 { return String(format: "%.1f KB/s", v / 1024) }
-    return String(format: "%.2f MB/s", v / (1024 * 1024))
+    if v < 1024 * 1024 * 1024 { return String(format: "%.2f MB/s", v / (1024 * 1024)) }
+    return String(format: "%.2f GB/s", v / (1024 * 1024 * 1024))
 }
 
 func formatBytes(_ bytes: UInt64) -> String {
@@ -381,35 +411,22 @@ func formatBytes(_ bytes: UInt64) -> String {
 
 func formatUptime(_ sec: Int64) -> String {
     let s = max(0, sec)
-    let h = s / 3600
-    let m = (s % 3600) / 60
-    let r = s % 60
-    return String(format: "%02d:%02d:%02d", h, m, r)
+    return String(format: "%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
 }
 
 func formatShortUptime(_ sec: Int64) -> String {
     let s = max(0, sec)
     let h = s / 3600
-    let m = (s % 3600) / 60
-    let r = s % 60
-    if h > 0 { return String(format: "%d:%02d:%02d", h, m, r) }
-    return String(format: "%02d:%02d", m, r)
+    if h > 0 { return String(format: "%d:%02d:%02d", h, (s % 3600) / 60, s % 60) }
+    return String(format: "%02d:%02d", (s % 3600) / 60, s % 60)
 }
 
 func routeModeDisplayName(_ mode: String) -> String {
-    switch mode {
-    case "global": return "全局"
-    case "direct": return "直連"
-    default:       return "規則"
-    }
+    mode == "global" ? "全局" : (mode == "direct" ? "直連" : "規則")
 }
 
 func routeModeLongLabel(_ mode: String) -> String {
-    switch mode {
-    case "global": return "全局代理"
-    case "direct": return "全部直連"
-    default:       return "規則分流"
-    }
+    mode == "global" ? "全局代理" : (mode == "direct" ? "全部直連" : "規則分流")
 }
 
 func countryCodeToFlag(_ code: String) -> String {
@@ -427,31 +444,36 @@ func countryCodeToFlag(_ code: String) -> String {
 func maskIP(_ ip: String) -> String {
     if ip.contains(":") { return "****:****:****" }
     let parts = ip.components(separatedBy: ".")
-    if parts.count == 4 { return "\(parts[0]).***.***.\(parts[3])" }
-    return "***.***.***.***"
+    return parts.count == 4 ? "\(parts[0]).***.***.\(parts[3])" : "***.***.***.***"
 }
 
-// Region detection aligned with Bettbox assets/scripts/managed.js regionDefinitions
-func detectRegionFlag(_ name: String) -> String {
-    let l = name.lowercased()
-    let patterns: [(String, String)] = [
-        ("🇭🇰", "🇭🇰|香港|hong\\s*kong|\\bhkg?\\b"),
-        ("🇯🇵", "🇯🇵|日本|東京|东京|大阪|京都|tokyo|osaka|japan|\\bjpn?\\b"),
-        ("🇺🇸", "🇺🇸|美國|美国|紐約|纽约|洛杉磯|洛杉矶|舊金山|旧金山|西雅圖|西雅图|聖何塞|圣何塞|silicon|dallas|chicago|america|united\\s*states|\\busa?\\b"),
-        ("🇸🇬", "🇸🇬|新加坡|獅城|狮城|singapore|\\bsgp?\\b"),
-        ("🇹🇼", "🇹🇼|台灣|台湾|台北|高雄|taiwan|taipei|\\btwn?\\b"),
-        ("🇰🇷", "🇰🇷|韓國|韩国|南韓|南韩|首爾|首尔|korea|seoul|\\bkor?\\b|\\bkr\\b"),
-        ("🇬🇧", "🇬🇧|英國|英国|倫敦|伦敦|london|\\buk\\b|\\bgb\\b"),
-        ("🇩🇪", "🇩🇪|德國|德国|法蘭克福|法兰克福|frankfurt|germany|\\bde\\b"),
-        ("🇫🇷", "🇫🇷|法國|法国|巴黎|paris|france|\\bfr\\b"),
-        ("🇳🇱", "🇳🇱|荷蘭|荷兰|阿姆斯特丹|amsterdam|\\bnl\\b"),
-        ("🇨🇦", "🇨🇦|加拿大|多倫多|多伦多|溫哥華|温哥华|canada|\\bca\\b"),
-        ("🇦🇺", "🇦🇺|澳洲|澳大利亞|澳大利亚|雪梨|悉尼|sydney|\\bau\\b"),
+// Pre-compiled once (avoids compiling 12 NSRegularExpressions on every SwiftUI render); matches HK01/JP02/US1.
+private let compiledRegionRules: [(String, NSRegularExpression)] = {
+    let defs: [(String, String)] = [
+        ("🇭🇰", "🇭🇰|香港|hong\\s*kong|(?<![a-z])hkg?(?![a-z])"),
+        ("🇯🇵", "🇯🇵|日本|東京|东京|大阪|京都|tokyo|osaka|japan|(?<![a-z])jpn?(?![a-z])"),
+        ("🇺🇸", "🇺🇸|美國|美国|紐約|纽约|洛杉磯|洛杉矶|舊金山|旧金山|西雅圖|西雅图|聖何塞|圣何塞|silicon|dallas|chicago|america|united\\s*states|(?<![a-z])usa?(?![a-z])"),
+        ("🇸🇬", "🇸🇬|新加坡|獅城|狮城|singapore|(?<![a-z])sgp?(?![a-z])"),
+        ("🇹🇼", "🇹🇼|台灣|台湾|台北|高雄|taiwan|taipei|(?<![a-z])twn?(?![a-z])"),
+        ("🇰🇷", "🇰🇷|韓國|韩国|南韓|南韩|首爾|首尔|korea|seoul|(?<![a-z])(?:kor?|kr)(?![a-z])"),
+        ("🇬🇧", "🇬🇧|英國|英国|倫敦|伦敦|london|(?<![a-z])(?:uk|gb)(?![a-z])"),
+        ("🇩🇪", "🇩🇪|德國|德国|法蘭克福|法兰克福|frankfurt|germany|(?<![a-z])de(?![a-z])"),
+        ("🇫🇷", "🇫🇷|法國|法国|巴黎|paris|france|(?<![a-z])fr(?![a-z])"),
+        ("🇳🇱", "🇳🇱|荷蘭|荷兰|阿姆斯特丹|amsterdam|(?<![a-z])nl(?![a-z])"),
+        ("🇨🇦", "🇨🇦|加拿大|多倫多|多伦多|溫哥華|温哥华|canada|(?<![a-z])ca(?![a-z])"),
+        ("🇦🇺", "🇦🇺|澳洲|澳大利亞|澳大利亚|雪梨|悉尼|sydney|(?<![a-z])au(?![a-z])"),
     ]
-    for (flag, pat) in patterns {
-        if l.range(of: pat, options: .regularExpression) != nil {
-            return flag
-        }
+    return defs.compactMap { flag, pat in
+        guard let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { return nil }
+        return (flag, re)
+    }
+}()
+
+func detectRegionFlag(_ name: String) -> String {
+    guard !name.isEmpty else { return "" }
+    let range = NSRange(name.startIndex..<name.endIndex, in: name)
+    for (flag, re) in compiledRegionRules {
+        if re.firstMatch(in: name, range: range) != nil { return flag }
     }
     return ""
 }
@@ -465,7 +487,10 @@ func delayColor(_ ms: Int64) -> Color {
 
 func randomHexToken(bytes count: Int = 24) -> String {
     var buf = [UInt8](repeating: 0, count: count)
-    _ = SecRandomCopyBytes(kSecRandomDefault, count, &buf)
+    if SecRandomCopyBytes(kSecRandomDefault, count, &buf) != errSecSuccess {
+        var rng = SystemRandomNumberGenerator()
+        for i in 0..<count { buf[i] = UInt8.random(in: 0...255, using: &rng) }
+    }
     return buf.map { String(format: "%02x", $0) }.joined()
 }
 
@@ -503,7 +528,7 @@ func primaryLANIP() -> String? {
         let name = String(cString: cur.pointee.ifa_name)
         if (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
            let sa = cur.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
-           (name == "en0" || name == "en1" || name.hasPrefix("en")) {
+           name.hasPrefix("en") {
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                 return String(cString: host)
@@ -515,7 +540,6 @@ func primaryLANIP() -> String? {
 }
 
 func tcpPingHost(_ host: String, port: Int, timeoutSec: Double = 2.5) -> Int64 {
-    let start = DispatchTime.now().uptimeNanoseconds
     var hints = addrinfo()
     hints.ai_socktype = SOCK_STREAM
     hints.ai_family = AF_UNSPEC
@@ -523,22 +547,32 @@ func tcpPingHost(_ host: String, port: Int, timeoutSec: Double = 2.5) -> Int64 {
     guard getaddrinfo(host, "\(port)", &hints, &res) == 0, let first = res else { return -1 }
     defer { freeaddrinfo(first) }
 
+    let timeoutNs = UInt64(max(0.1, timeoutSec) * 1_000_000_000)
     var cur: UnsafeMutablePointer<addrinfo>? = first
     while let ai = cur {
         let fd = socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
         if fd >= 0 {
             let flags = fcntl(fd, F_GETFL, 0)
             _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            let start = DispatchTime.now().uptimeNanoseconds // exclude DNS time
             let cr = connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen)
             var ok = (cr == 0)
             if !ok && errno == EINPROGRESS {
-                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                let pr = poll(&pfd, 1, Int32(timeoutSec * 1000))
-                if pr > 0 {
-                    var soErr: Int32 = 0
-                    var len = socklen_t(MemoryLayout<Int32>.size)
-                    getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
-                    ok = (soErr == 0)
+                let deadline = start &+ timeoutNs
+                while true {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if now >= deadline { break }
+                    let remMs = Int32(max(1, (deadline - now) / 1_000_000))
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let pr = poll(&pfd, 1, remMs)
+                    if pr < 0 && errno == EINTR { continue }
+                    if pr > 0 {
+                        var soErr: Int32 = 0
+                        var len = socklen_t(MemoryLayout<Int32>.size)
+                        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
+                        ok = (soErr == 0)
+                    }
+                    break
                 }
             }
             close(fd)
@@ -552,7 +586,7 @@ func tcpPingHost(_ host: String, port: Int, timeoutSec: Double = 2.5) -> Int64 {
     return -1
 }
 
-// MARK: - macOS System Proxy Helper (honors Bettbox bypass domains in Rule mode)
+// MARK: - macOS System Proxy Helper
 
 enum SystemProxyHelper {
     private static func runNetworkSetup(_ args: [String]) -> (Int32, String) {
@@ -564,19 +598,26 @@ enum SystemProxyHelper {
         p.standardError = pipe
         do {
             try p.run()
-            p.waitUntilExit()
+            // Drain stdout/stderr before waitUntilExit to avoid 64 KiB pipe deadlock.
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
             return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
         } catch {
             return (-1, error.localizedDescription)
         }
     }
 
+    private static func sanitizedBypass(_ raw: [String]) -> [String] {
+        let cleaned = raw
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("-") && $0.lowercased() != "empty" }
+        return cleaned.isEmpty ? ["127.0.0.1", "localhost", "[::1]"] : cleaned
+    }
+
     static func activeServices() -> [String] {
         let (code, out) = runNetworkSetup(["-listallnetworkservices"])
         guard code == 0 else { return ["Wi-Fi"] }
-        let names = out
-            .components(separatedBy: .newlines)
+        let names = out.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("An asterisk") && !$0.hasPrefix("*") }
         let preferred = names.filter {
@@ -586,27 +627,39 @@ enum SystemProxyHelper {
         return preferred.isEmpty ? Array(names.prefix(2)) : preferred
     }
 
+    private static func disableService(_ svc: String) {
+        _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "off"])
+        _ = runNetworkSetup(["-setwebproxystate", svc, "off"])
+        _ = runNetworkSetup(["-setsecurewebproxystate", svc, "off"])
+    }
+
+    static func updateBypassDomainsOnly(services: [String], bypassDomains: [String]) {
+        let bypass = sanitizedBypass(bypassDomains)
+        for svc in services {
+            _ = runNetworkSetup(["-setproxybypassdomains", svc] + bypass)
+        }
+    }
+
     static func apply(enabled: Bool, port: Int, services: [String], bypassDomains: [String]) -> String? {
+        let bypass = sanitizedBypass(bypassDomains)
+        var enabledSoFar: [String] = []
         for svc in services {
             if enabled {
                 let r1 = runNetworkSetup(["-setsocksfirewallproxy", svc, "127.0.0.1", "\(port)"])
-                _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "on"])
-                _ = runNetworkSetup(["-setwebproxy", svc, "127.0.0.1", "\(port)"])
-                _ = runNetworkSetup(["-setwebproxystate", svc, "on"])
-                _ = runNetworkSetup(["-setsecurewebproxy", svc, "127.0.0.1", "\(port)"])
-                _ = runNetworkSetup(["-setsecurewebproxystate", svc, "on"])
-                let cleaned = bypassDomains
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                let args = ["-setproxybypassdomains", svc] + (cleaned.isEmpty ? ["127.0.0.1", "localhost", "[::1]"] : cleaned)
-                _ = runNetworkSetup(args)
-                if r1.0 != 0 {
+                let r2 = runNetworkSetup(["-setsocksfirewallproxystate", svc, "on"])
+                let r3 = runNetworkSetup(["-setwebproxy", svc, "127.0.0.1", "\(port)"])
+                let r4 = runNetworkSetup(["-setwebproxystate", svc, "on"])
+                let r5 = runNetworkSetup(["-setsecurewebproxy", svc, "127.0.0.1", "\(port)"])
+                let r6 = runNetworkSetup(["-setsecurewebproxystate", svc, "on"])
+                _ = runNetworkSetup(["-setproxybypassdomains", svc] + bypass)
+                if r1.0 != 0 || r2.0 != 0 || r3.0 != 0 || r4.0 != 0 || r5.0 != 0 || r6.0 != 0 {
+                    disableService(svc)
+                    for prev in enabledSoFar { disableService(prev) }
                     return "設定系統代理失敗（\(svc)）"
                 }
+                enabledSoFar.append(svc)
             } else {
-                _ = runNetworkSetup(["-setsocksfirewallproxystate", svc, "off"])
-                _ = runNetworkSetup(["-setwebproxystate", svc, "off"])
-                _ = runNetworkSetup(["-setsecurewebproxystate", svc, "off"])
+                disableService(svc)
             }
         }
         return nil

@@ -11,6 +11,13 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
+var spliceBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
 // PrefixedConn replays unread prefix bytes before reading from the underlying net.Conn.
 type PrefixedConn struct {
 	net.Conn
@@ -63,8 +70,14 @@ func SpliceFallback(client, decoy net.Conn, prefix []byte) {
 
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		buf := make([]byte, 32*1024)
-		_, err := io.CopyBuffer(dst, src, buf)
+		var err error
+		if _, isTCP := dst.(*net.TCPConn); isTCP {
+			_, err = io.Copy(dst, src)
+		} else {
+			bp := spliceBufPool.Get().(*[]byte)
+			_, err = io.CopyBuffer(dst, src, *bp)
+			spliceBufPool.Put(bp)
+		}
 		if err == nil {
 			if cw, ok := dst.(closeWriter); ok {
 				_ = cw.CloseWrite()

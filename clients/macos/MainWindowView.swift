@@ -20,16 +20,8 @@ struct MainWindowView: View {
             .background(AlmaTheme.bg)
 
             if let t = ctl.toast {
-                Text(t)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(AlmaTheme.primaryFg)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(AlmaTheme.fg.opacity(0.92))
-                    .clipShape(Capsule())
-                    .padding(.bottom, 16)
+                ToastPill(text: t)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .allowsHitTesting(false)
             }
 
             if ctl.showImport {
@@ -55,16 +47,8 @@ struct MainWindowView: View {
 
     private var sidebarRail: some View {
         VStack(spacing: 6) {
-            if let ns = cachedEmblemImage {
-                Image(nsImage: ns)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 28, height: 28)
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(AlmaTheme.border, lineWidth: 0.8))
-                    .padding(.bottom, 10)
-            }
+            EmblemBadge(size: 28, bordered: true)
+                .padding(.bottom, 10)
 
             ForEach([NavTab.dashboard, .proxies, .rules, .connections, .logs]) { tab in
                 railItem(tab)
@@ -72,10 +56,7 @@ struct MainWindowView: View {
 
             Spacer()
 
-            // Compact live connection dot at bottom of rail
-            Circle()
-                .fill(phaseDotColor)
-                .frame(width: 7, height: 7)
+            PhaseDot(phase: ctl.phase, size: 7)
                 .help(phaseStatusText)
                 .padding(.bottom, 6)
 
@@ -118,15 +99,6 @@ struct MainWindowView: View {
         .buttonStyle(QuietPressStyle())
         .help(tab.title)
         .accessibilityLabel(tab.title)
-    }
-
-    private var phaseDotColor: Color {
-        switch ctl.phase {
-        case .running:  return AlmaTheme.statusOk
-        case .starting: return AlmaTheme.warn
-        case .stopped:  return AlmaTheme.fgMuted.opacity(0.45)
-        case .failed:   return AlmaTheme.danger
-        }
     }
 
     private var phaseStatusText: String {
@@ -180,9 +152,7 @@ struct MainWindowView: View {
                     if let prof = ctl.selectedProfile {
                         Button(action: { ctl.activeTab = .proxies }) {
                             HStack(spacing: 6) {
-                                Circle()
-                                    .fill(phaseDotColor)
-                                    .frame(width: 6, height: 6)
+                                PhaseDot(phase: ctl.phase, size: 6)
                                 if !prof.regionFlag.isEmpty {
                                     Text(prof.regionFlag).font(.system(size: 12))
                                 }
@@ -207,24 +177,7 @@ struct MainWindowView: View {
                 .padding(.bottom, 2)
 
                 if case .failed(let msg) = ctl.phase {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 12))
-                            .foregroundColor(AlmaTheme.danger)
-                        Text(msg)
-                            .font(.system(size: 12))
-                            .foregroundColor(AlmaTheme.danger)
-                            .lineLimit(2)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(AlmaTheme.danger.opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(AlmaTheme.danger.opacity(0.26), lineWidth: 0.8)
-                    )
+                    ErrorBanner(message: msg)
                 }
 
                 // Row 1: Running Mode (Bettbox OutboundModeV2) + Start/Uptime Control
@@ -306,9 +259,7 @@ struct MainWindowView: View {
             .foregroundColor(AlmaTheme.fgSub)
             .padding(.horizontal, 10)
             .padding(.vertical, 5.5)
-            .background(AlmaTheme.card)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            .almaSurface(radius: 8)
         }
         .buttonStyle(QuietPressStyle())
     }
@@ -447,7 +398,8 @@ struct MainWindowView: View {
     private var trafficUsageCard: some View {
         let up = ctl.status?.tx_bytes ?? 0
         let down = ctl.status?.rx_bytes ?? 0
-        let total = up &+ down
+        let sum = up.addingReportingOverflow(down)
+        let total = sum.overflow ? UInt64.max : sum.partialValue
         return BentoCard(watermarkIcon: "chart.pie", watermarkAngle: 10) {
             VStack(alignment: .leading, spacing: 8) {
                 BentoHeader(icon: "chart.pie", title: "流量統計")
@@ -618,7 +570,7 @@ struct MainWindowView: View {
                     .font(.system(size: 18, weight: .semibold, design: .monospaced))
                     .monospacedDigit()
                     .foregroundColor(AlmaTheme.fg)
-                SpeedSparklineView(values: ctl.memHistory, color: AlmaTheme.statusOk, fillOpacity: 0.14)
+                SpeedSparklineView(values: ctl.memHistory, color: AlmaTheme.statusOk, fillOpacity: 0.14, minPeak: 32)
                     .frame(height: 28)
                 Spacer(minLength: 2)
                 Button(action: { ctl.copyLANIP() }) {
@@ -727,9 +679,7 @@ struct MainWindowView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(AlmaTheme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+                .almaSurface(radius: 9)
             }
 
             if ctl.filteredProfiles.isEmpty {
@@ -871,9 +821,7 @@ struct MainWindowView: View {
                         .foregroundColor(AlmaTheme.fgSub)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(AlmaTheme.card)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+                        .almaSurface(radius: 8)
                     }
                     .buttonStyle(QuietPressStyle())
                 }
@@ -885,7 +833,7 @@ struct MainWindowView: View {
                         HStack(spacing: 8) {
                             statPill("CN IPv4", "\(ctl.status?.cn_ipv4_ranges ?? 4119) 段")
                             statPill("CN IPv6", "\(ctl.status?.cn_ipv6_ranges ?? 2015) 段")
-                            statPill("內建域名", "\(ctl.status?.cn_domain_count ?? 360)+")
+                            statPill("內建域名", "\(ctl.status?.cn_domain_count ?? 472)+")
                             statPill("自訂規則", "\(ctl.customRuleCount) 條")
                             Spacer()
                         }
@@ -965,16 +913,23 @@ struct MainWindowView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
 
-                        if let res = ctl.ruleTestResult, res.ok {
+                        if let res = ctl.ruleTestResult {
                             HStack(spacing: 8) {
-                                Text(res.target ?? "")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(AlmaTheme.fgSub)
-                                RouteActionBadge(action: res.action ?? "proxy", rule: res.rule ?? "")
-                                Spacer()
-                                Text("模式：\(routeModeDisplayName(res.mode ?? ctl.settings.routeMode))")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(AlmaTheme.fgMuted)
+                                if res.ok {
+                                    Text(res.target ?? "")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(AlmaTheme.fgSub)
+                                    RouteActionBadge(action: res.action ?? "proxy", rule: res.rule ?? "")
+                                    Spacer()
+                                    Text("模式：\(routeModeDisplayName(res.mode ?? ctl.settings.routeMode))")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(AlmaTheme.fgMuted)
+                                } else {
+                                    Text(res.error ?? "規則測試失敗")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(AlmaTheme.danger)
+                                    Spacer()
+                                }
                             }
                             .padding(.top, 2)
                         }
@@ -1128,9 +1083,7 @@ struct MainWindowView: View {
                         .font(.system(size: 11.5))
                         .foregroundColor(AlmaTheme.fgSub)
                         .frame(width: 28, height: 26)
-                        .background(AlmaTheme.card)
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+                        .almaSurface(radius: 7)
                 }
                 .buttonStyle(QuietPressStyle())
                 Button("清空") { ctl.clearConnections() }
@@ -1139,9 +1092,7 @@ struct MainWindowView: View {
                     .foregroundColor(AlmaTheme.fgMuted)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(AlmaTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+                    .almaSurface(radius: 7)
             }
             .padding(.top, 18)
 
@@ -1163,9 +1114,7 @@ struct MainWindowView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4.5)
-                .background(AlmaTheme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+                .almaSurface(radius: 7)
             }
 
             if ctl.filteredConnections.isEmpty {
@@ -1209,9 +1158,7 @@ struct MainWindowView: View {
                             .padding(.vertical, 7.5)
                         }
                     }
-                    .background(AlmaTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+                    .almaSurface(radius: 12)
                     .padding(.bottom, 16)
                 }
             }
@@ -1242,9 +1189,7 @@ struct MainWindowView: View {
                     .foregroundColor(AlmaTheme.fgMuted)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(AlmaTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+                    .almaSurface(radius: 7)
             }
             .padding(.top, 18)
 
@@ -1277,9 +1222,7 @@ struct MainWindowView: View {
                 .padding(12)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(AlmaTheme.card)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            .almaSurface(radius: 12)
             .padding(.bottom, 16)
         }
         .padding(.horizontal, 22)
@@ -1420,10 +1363,10 @@ struct MainWindowView: View {
                     }
                 }
 
-                // DNS & Delay Test URL (Bettbox presets)
+                // Direct DNS
                 BentoCard(padding: 14) {
                     VStack(alignment: .leading, spacing: 10) {
-                        BentoHeader(icon: "server.rack", title: "DNS 與測速預設")
+                        BentoHeader(icon: "server.rack", title: "直連 DNS")
                         HStack(spacing: 8) {
                             Text("直連 DNS")
                                 .font(.system(size: 12.5))
@@ -1434,8 +1377,7 @@ struct MainWindowView: View {
                                 .foregroundColor(AlmaTheme.fg)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 5)
-                                .background(AlmaTheme.muted)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .almaSurface(fill: AlmaTheme.muted, radius: 7, stroke: nil)
                                 .onSubmit { ctl.applyDirectDNS() }
                             Button("套用") { ctl.applyDirectDNS() }
                                 .buttonStyle(QuietPressStyle())
@@ -1443,32 +1385,7 @@ struct MainWindowView: View {
                                 .foregroundColor(AlmaTheme.primary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(AlmaTheme.primarySoft)
-                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
-
-                        Rectangle().fill(AlmaTheme.borderSoft).frame(height: 0.75)
-
-                        HStack(spacing: 6) {
-                            Text("測速網址")
-                                .font(.system(size: 12.5))
-                                .foregroundColor(AlmaTheme.fgSub)
-                            Spacer()
-                            ForEach(bettboxPresetTestURLs, id: \.1) { item in
-                                let active = (ctl.settings.testURL == item.1)
-                                Button(item.0) {
-                                    ctl.settings.testURL = item.1
-                                    ctl.saveSettings()
-                                    ctl.showToast("已切換測速網址：\(item.0)")
-                                }
-                                .buttonStyle(QuietPressStyle())
-                                .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                                .foregroundColor(active ? AlmaTheme.primaryFg : AlmaTheme.fgMuted)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(active ? AlmaTheme.primary : AlmaTheme.muted)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            }
+                                .almaSurface(fill: AlmaTheme.primarySoft, radius: 7, stroke: nil)
                         }
                     }
                 }
@@ -1490,12 +1407,11 @@ struct MainWindowView: View {
                 }
 
                 HStack {
-                    Text("Veil22 v1.2.0 · Alma × Bettbox UI · 關閉視窗後保留於選單列")
+                    Text("Veil22 v1.2.1 · Alma × Bettbox UI · 關閉視窗後保留於選單列")
                         .font(.system(size: 11))
                         .foregroundColor(AlmaTheme.fgMuted)
                     Spacer()
                     Button("完全結束 Veil22") {
-                        ctl.shutdownForQuit()
                         NSApplication.shared.terminate(nil)
                     }
                     .buttonStyle(QuietPressStyle())
@@ -1551,7 +1467,7 @@ struct MainWindowView: View {
         ZStack {
             Color.black.opacity(0.28)
                 .ignoresSafeArea()
-                .onTapGesture { ctl.showImport = false }
+                .onTapGesture { ctl.dismissImportModal() }
 
             VStack(alignment: .leading, spacing: 11) {
                 Text(ctl.editingProfileID == nil ? "新增節點" : "編輯節點")
@@ -1598,10 +1514,7 @@ struct MainWindowView: View {
 
                     Spacer()
 
-                    Button("取消") {
-                        ctl.editingProfileID = nil
-                        ctl.showImport = false
-                    }
+                    Button("取消") { ctl.dismissImportModal() }
                     .buttonStyle(QuietPressStyle())
                     .font(.system(size: 12))
                     .foregroundColor(AlmaTheme.fgMuted)
@@ -1622,9 +1535,7 @@ struct MainWindowView: View {
             }
             .padding(18)
             .frame(width: 400)
-            .background(AlmaTheme.card)
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+            .almaSurface(radius: 16)
             .shadow(color: Color.black.opacity(0.18), radius: 24, y: 10)
         }
     }

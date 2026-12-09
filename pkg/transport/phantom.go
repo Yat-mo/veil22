@@ -217,19 +217,123 @@ func ResolveUTLSFingerprint(name string) utls.ClientHelloID {
 	}
 }
 
+func putUint48BE(dst []byte, v int64) {
+	u := uint64(v)
+	dst[0] = byte(u >> 40)
+	dst[1] = byte(u >> 32)
+	dst[2] = byte(u >> 24)
+	dst[3] = byte(u >> 16)
+	dst[4] = byte(u >> 8)
+	dst[5] = byte(u)
+}
+
+func getUint48BE(src []byte) int64 {
+	return int64(uint64(src[0])<<40 | uint64(src[1])<<32 | uint64(src[2])<<24 |
+		uint64(src[3])<<16 | uint64(src[4])<<8 | uint64(src[5]))
+}
+
+// timestampWithinWindow compares |nowSec - tsSec| against maxDiff in whole seconds
+// using unsigned arithmetic, immune to int64 nanosecond multiplication overflow.
+func timestampWithinWindow(nowSec, tsSec int64, maxDiff time.Duration) bool {
+	if maxDiff < 0 {
+		return false
+	}
+	maxSec := uint64(maxDiff / time.Second)
+	var diff uint64
+	if nowSec >= tsSec {
+		diff = uint64(nowSec - tsSec)
+	} else {
+		diff = uint64(tsSec - nowSec)
+	}
+	return diff <= maxSec
+}
+
+func buildServerSwitchResp(cEphPub *ecdh.PublicKey, wantPQ bool, mlkemEK []byte, clientPadDigest [16]byte, scheme *padding.Scheme, padCap int) (ssPlain, ephSS, pqSS []byte, pqEnabled bool, err error) {
+	sEphPriv, err := vcrypto.GenerateX25519()
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	ephSS, err = sEphPriv.ECDH(cEphPub)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	var (
+		sFlags      byte
+		pqCT        []byte
+		schemeBytes []byte
+	)
+	if wantPQ && len(mlkemEK) == vcrypto.MLKEM768EK {
+		pqSS, pqCT, err = vcrypto.EncapsulateMLKEM768(mlkemEK)
+		if err != nil {
+			vcrypto.Zeroize(ephSS)
+			return nil, nil, nil, false, err
+		}
+		sFlags |= switchFlagPQ
+		pqEnabled = true
+	}
+	baseOverhead := 1 + 1 + 32 + 2 + len(pqCT) + 2 + 2
+	if scheme != nil && clientPadDigest != scheme.Digest {
+		cand := []byte(scheme.Raw)
+		if baseOverhead+len(cand) <= MaxRecordPlaintext {
+			schemeBytes = cand
+			sFlags |= switchFlagPaddingUpdate
+		}
+	}
+	padLen := scheme.SwitchPaddingLen()
+	if padCap > 0 && padLen > padCap {
+		padLen = padCap
+	}
+	if maxPad := MaxRecordPlaintext - baseOverhead - len(schemeBytes); padLen > maxPad {
+		padLen = maxPad
+	}
+	if padLen < 0 {
+		padLen = 0
+	}
+	ssPlain = encodeServerSwitch(sFlags, sEphPriv.PublicKey().Bytes(), pqCT, schemeBytes, padLen)
+	return ssPlain, ephSS, pqSS, pqEnabled, nil
+}
+
+func finishClientSwitch(ssPlain []byte, cEphPriv *ecdh.PrivateKey, enablePQ bool, mlkemDK *mlkem.DecapsulationKey768) (ephSS, pqSS []byte, pqEnabled bool, updatedScheme *padding.Scheme, err error) {
+	ss, err := decodeServerSwitch(ssPlain)
+	vcrypto.Zeroize(ssPlain)
+	if err != nil || ss.ver != ProtocolVersion {
+		return nil, nil, false, nil, ErrBadSwitch
+	}
+	sEphPub, err := vcrypto.ParseX25519Public(ss.sEphPub)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+	ephSS, err = cEphPriv.ECDH(sEphPub)
+	if err != nil {
+		return nil, nil, false, nil, err
+	}
+	if enablePQ {
+		if ss.flags&switchFlagPQ == 0 || len(ss.mlkemCT) != vcrypto.MLKEM768CT {
+			vcrypto.Zeroize(ephSS)
+			return nil, nil, false, nil, fmt.Errorf("%w: missing ML-KEM-768 ciphertext", ErrBadSwitch)
+		}
+		pqSS, err = mlkemDK.Decapsulate(ss.mlkemCT)
+		if err != nil {
+			vcrypto.Zeroize(ephSS)
+			return nil, nil, false, nil, err
+		}
+		pqEnabled = true
+	}
+	if ss.flags&switchFlagPaddingUpdate != 0 && len(ss.schemeBytes) > 0 {
+		if parsed, perr := padding.Parse(string(ss.schemeBytes)); perr == nil {
+			updatedScheme = parsed
+		}
+	}
+	return ephSS, pqSS, pqEnabled, updatedScheme, nil
+}
+
 func encodeClientHelloPlaintext(uid [vcrypto.UserIDSize]byte, unixSec int64) [16]byte {
 	var pt [16]byte
 	pt[0] = ProtocolVersion
 	pt[1] = 0x00 // reserved flags
 	copy(pt[2:8], uid[:])
 	// 48-bit big-endian unix timestamp (avoids year-2106 rollover).
-	u := uint64(unixSec)
-	pt[8] = byte(u >> 40)
-	pt[9] = byte(u >> 32)
-	pt[10] = byte(u >> 24)
-	pt[11] = byte(u >> 16)
-	pt[12] = byte(u >> 8)
-	pt[13] = byte(u)
+	putUint48BE(pt[8:14], unixSec)
 	_, _ = rand.Read(pt[14:16])
 	return pt
 }
@@ -238,16 +342,8 @@ func decodeClientHelloPlaintext(pt []byte) (ver, flags byte, uid [vcrypto.UserID
 	if len(pt) != 16 {
 		return 0, 0, uid, 0, false
 	}
-	ver = pt[0]
-	flags = pt[1]
 	copy(uid[:], pt[2:8])
-	u := uint64(pt[8])<<40 |
-		uint64(pt[9])<<32 |
-		uint64(pt[10])<<24 |
-		uint64(pt[11])<<16 |
-		uint64(pt[12])<<8 |
-		uint64(pt[13])
-	return ver, flags, uid, int64(u), true
+	return pt[0], pt[1], uid, getUint48BE(pt[8:14]), true
 }
 
 func encodeClientSwitch(cipherID vcrypto.CipherID, flags byte, userProof [16]byte, cEphPub, mlkemEK []byte, padDigest [16]byte, padLen int) []byte {
@@ -397,6 +493,10 @@ func decodeServerSwitch(b []byte) (*parsedServerSwitch, error) {
 // transparently TCP-spliced verbatim to the real decoy HTTPS site and returns
 // (nil, nil, ErrFallbackHandled).
 func AcceptPhantom(ctx context.Context, client net.Conn, cfg *PhantomServerConfig) (*RecordConn, *HandshakeResult, error) {
+	if cfg == nil || cfg.PrivateKey == nil {
+		_ = client.Close()
+		return nil, nil, errors.New("missing server private key")
+	}
 	cfg.defaults()
 	_ = client.SetDeadline(time.Now().Add(cfg.HandshakeTimeout))
 
@@ -467,11 +567,7 @@ func AcceptPhantom(ctx context.Context, client net.Conn, cfg *PhantomServerConfi
 		return fallbackTo(decoyAddr, raw)
 	}
 	now := cfg.Now()
-	diff := now.Unix() - tsSec
-	if diff < 0 {
-		diff = -diff
-	}
-	if time.Duration(diff)*time.Second > cfg.MaxTimeDiff {
+	if !timestampWithinWindow(now.Unix(), tsSec, cfg.MaxTimeDiff) {
 		return fallbackTo(decoyAddr, raw)
 	}
 	user, exists := cfg.Users[uid]
@@ -526,7 +622,9 @@ func AcceptPhantom(ctx context.Context, client net.Conn, cfg *PhantomServerConfi
 	}
 
 	shInfo, err := tlsrecord.ParseServerHello(firstBurst[tlsrecord.HeaderLen : tlsrecord.HeaderLen+shRecLen])
-	if err != nil || !shInfo.SupportsTLS13 || shInfo.IsHRR || shInfo.HasDowngradeSentinel {
+	supportedGroup := err == nil && shInfo.HasServerShare &&
+		(shInfo.ServerShare.Group == tlsrecord.GroupX25519 || shInfo.ServerShare.Group == tlsrecord.GroupX25519MLKEM768)
+	if err != nil || !shInfo.SupportsTLS13 || shInfo.IsHRR || shInfo.HasDowngradeSentinel || !supportedGroup {
 		_, _ = client.Write(firstBurst)
 		if len(raw) > tlsrecord.HeaderLen+chRecordLen {
 			SpliceFallback(client, decoy, raw[tlsrecord.HeaderLen+chRecordLen:])
@@ -647,63 +745,28 @@ func AcceptPhantom(ctx context.Context, client net.Conn, cfg *PhantomServerConfi
 						// ClientFinished get relayed verbatim before ServerSwitch (defeats Aparecium).
 						waitForDecoyNST(cfg, &nstRelayed, nstNotify, decoyEOF)
 
-						sEphPriv, kerr := vcrypto.GenerateX25519()
-						if kerr != nil {
-							_ = decoy.Close()
-							_ = client.Close()
-							<-decoyDone
-							return nil, nil, kerr
-						}
 						cEphPub, kerr := vcrypto.ParseX25519Public(cs.cEphPub)
 						if kerr != nil {
+							vcrypto.Zeroize(switchPlain)
 							_ = decoy.Close()
 							_ = client.Close()
 							<-decoyDone
 							return nil, nil, kerr
 						}
-						ephSS, kerr := sEphPriv.ECDH(cEphPub)
+						ssPlain, ephSS, pqSS, pqEnabled, kerr := buildServerSwitchResp(
+							cEphPub, cs.flags&switchFlagPQ != 0, cs.mlkemEK, cs.padDigest, cfg.PaddingScheme, 0)
 						if kerr != nil {
+							vcrypto.Zeroize(switchPlain)
 							_ = decoy.Close()
 							_ = client.Close()
 							<-decoyDone
 							return nil, nil, kerr
 						}
 						defer vcrypto.Zeroize(ephSS)
+						defer vcrypto.Zeroize(pqSS)
 
-						var (
-							sFlags      byte
-							pqSS, pqCT  []byte
-							pqEnabled   bool
-							schemeBytes []byte
-						)
-						if cs.flags&switchFlagPQ != 0 && len(cs.mlkemEK) == vcrypto.MLKEM768EK {
-							pqSS, pqCT, kerr = vcrypto.EncapsulateMLKEM768(cs.mlkemEK)
-							if kerr != nil {
-								_ = decoy.Close()
-								_ = client.Close()
-								<-decoyDone
-								return nil, nil, kerr
-							}
-							defer vcrypto.Zeroize(pqSS)
-							sFlags |= switchFlagPQ
-							pqEnabled = true
-						}
-						if cfg.PaddingScheme != nil && cs.padDigest != cfg.PaddingScheme.Digest {
-							schemeBytes = []byte(cfg.PaddingScheme.Raw)
-							sFlags |= switchFlagPaddingUpdate
-						}
-
-						padLen := cfg.PaddingScheme.SwitchPaddingLen()
-						maxPad := MaxRecordPlaintext - (1 + 1 + 32 + 2 + len(pqCT) + 2 + len(schemeBytes) + 2)
-						if padLen > maxPad {
-							padLen = maxPad
-						}
-						if padLen < 0 {
-							padLen = 0
-						}
-
-						ssPlain := encodeServerSwitch(sFlags, sEphPriv.PublicKey().Bytes(), pqCT, schemeBytes, padLen)
 						csHash := vcrypto.Sum256(switchPlain)
+						vcrypto.Zeroize(switchPlain)
 						initS2CKey := vcrypto.DeriveKey(vcrypto.CtxInitS2C, authKey, origServerRandom[:], chHash[:], csHash[:])
 						defer vcrypto.Zeroize(initS2CKey)
 						initS2CAEAD, kerr := vcrypto.NewAES256GCM(initS2CKey)
@@ -764,6 +827,7 @@ func AcceptPhantom(ctx context.Context, client net.Conn, cfg *PhantomServerConfi
 						}, nil
 					}
 				}
+				vcrypto.Zeroize(switchPlain)
 			}
 
 			// Not our switch record (e.g. genuine ClientFinished or cover HTTP request): forward verbatim.
@@ -779,6 +843,12 @@ func AcceptPhantom(ctx context.Context, client net.Conn, cfg *PhantomServerConfi
 				// Permanently transition to pure bidirectional relay so long decoy sessions spend 0 AEAD CPU.
 				_ = client.SetDeadline(time.Time{})
 				_ = decoy.SetDeadline(time.Time{})
+				go func() {
+					<-decoyDone
+					if cw, ok := client.(closeWriter); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
 				_, _ = io.Copy(decoy, clientBufReader)
 				if cw, ok := decoy.(closeWriter); ok {
 					_ = cw.CloseWrite()
@@ -1138,19 +1208,17 @@ func (v *veilClientConn) computeTLS13SharedSecret(share tlsrecord.KeyShare) ([]b
 
 func (v *veilClientConn) readNextRecord() (tlsrecord.Record, error) {
 	if len(v.current) > 0 {
-		// Unlikely after uTLS completes cleanly on record boundary, but stitch safely.
-		var r io.Reader = bytes.NewReader(v.current)
+		// Preserve any unread bytes following the first record inside v.br.
+		rs := make([]io.Reader, 0, 2+len(v.queue))
+		rs = append(rs, bytes.NewReader(v.current))
 		v.current = nil
-		if len(v.queue) > 0 {
-			rs := []io.Reader{r}
-			for _, q := range v.queue {
-				rs = append(rs, bytes.NewReader(q))
-			}
-			v.queue = nil
-			rs = append(rs, v.br)
-			return tlsrecord.ReadRecord(io.MultiReader(rs...), tlsrecord.MaxCiphertextLen)
+		for _, q := range v.queue {
+			rs = append(rs, bytes.NewReader(q))
 		}
-		return tlsrecord.ReadRecord(io.MultiReader(r, v.br), tlsrecord.MaxCiphertextLen)
+		v.queue = nil
+		rs = append(rs, v.br)
+		v.br = bufio.NewReaderSize(io.MultiReader(rs...), 32*1024)
+		return tlsrecord.ReadRecord(v.br, tlsrecord.MaxCiphertextLen)
 	}
 	if len(v.queue) > 0 {
 		raw := v.queue[0]
@@ -1183,6 +1251,9 @@ func (v *veilClientConn) drainUnreadPrefix() []byte {
 // verifies any genuine relayed NewSessionTicket records, and completes the
 // post-quantum hybrid (X25519 + ML-KEM-768) forward-secret session switch.
 func DialPhantom(ctx context.Context, cfg *PhantomClientConfig) (*RecordConn, *HandshakeResult, error) {
+	if cfg == nil || cfg.ServerPublicKey == nil {
+		return nil, nil, errors.New("missing server public key")
+	}
 	cfg.defaults()
 
 	rawConn, err := cfg.DialContext(ctx, "tcp", cfg.ServerAddr)
@@ -1421,50 +1492,16 @@ func DialPhantom(ctx context.Context, cfg *PhantomClientConfig) (*RecordConn, *H
 		return nil, nil, ErrRecordAuthFailed
 	}
 
-	ss, err := decodeServerSwitch(ssPlain)
-	vcrypto.Zeroize(ssPlain)
-	if err != nil || ss.ver != ProtocolVersion {
-		_, _ = rawConn.Write(tlsrecord.BuildFakeEncryptedAlertRecord())
-		_ = rawConn.Close()
-		return nil, nil, ErrBadSwitch
-	}
-
-	sEphPub, err := vcrypto.ParseX25519Public(ss.sEphPub)
+	ephSS, pqSS, pqEnabled, updatedScheme, err := finishClientSwitch(ssPlain, cEphPriv, cfg.EnablePQ, mlkemDK)
 	if err != nil {
-		_ = rawConn.Close()
-		return nil, nil, err
-	}
-	ephSS, err := cEphPriv.ECDH(sEphPub)
-	if err != nil {
+		if errors.Is(err, ErrBadSwitch) {
+			_, _ = rawConn.Write(tlsrecord.BuildFakeEncryptedAlertRecord())
+		}
 		_ = rawConn.Close()
 		return nil, nil, err
 	}
 	defer vcrypto.Zeroize(ephSS)
-
-	var (
-		pqSS      []byte
-		pqEnabled bool
-	)
-	if cfg.EnablePQ {
-		if ss.flags&switchFlagPQ == 0 || len(ss.mlkemCT) != vcrypto.MLKEM768CT {
-			_ = rawConn.Close()
-			return nil, nil, fmt.Errorf("%w: server omitted required ML-KEM-768 ciphertext", ErrBadSwitch)
-		}
-		pqSS, err = mlkemDK.Decapsulate(ss.mlkemCT)
-		if err != nil {
-			_ = rawConn.Close()
-			return nil, nil, err
-		}
-		defer vcrypto.Zeroize(pqSS)
-		pqEnabled = true
-	}
-
-	var updatedScheme *padding.Scheme
-	if ss.flags&switchFlagPaddingUpdate != 0 && len(ss.schemeBytes) > 0 {
-		if parsed, perr := padding.Parse(string(ss.schemeBytes)); perr == nil {
-			updatedScheme = parsed
-		}
-	}
+	defer vcrypto.Zeroize(pqSS)
 
 	keys, err := vcrypto.DeriveSessionKeys(cfg.CipherID, ephSS, pqSS, ecdhSS, cfg.UserPSK[:], vc.origServerRandom[:], chHash[:])
 	if err != nil {
@@ -1496,6 +1533,8 @@ func DialPhantom(ctx context.Context, cfg *PhantomClientConfig) (*RecordConn, *H
 
 func sendBenignCoverRequest(uConn *utls.UConn, sni, path string) {
 	_ = uConn.SetDeadline(time.Now().Add(3 * time.Second))
+	path = strings.NewReplacer("\r", "", "\n", "").Replace(path)
+	sni = strings.NewReplacer("\r", "", "\n", "").Replace(sni)
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}

@@ -24,9 +24,8 @@ const (
 	NonceSize    = 12
 	AEADTagSize  = 16
 	X25519Size   = 32
-	MLKEM768EK   = mlkem.EncapsulationKeySize768
-	MLKEM768CT   = mlkem.CiphertextSize768
-	MLKEM768Seed = mlkem.SeedSize
+	MLKEM768EK  = mlkem.EncapsulationKeySize768
+	MLKEM768CT  = mlkem.CiphertextSize768
 )
 
 // Domain separation contexts for BLAKE3 derive_key (inspired by SIP022).
@@ -121,15 +120,25 @@ func DeriveKey(context string, parts ...[]byte) []byte {
 }
 
 func DeriveKeyLen(context string, outLen int, parts ...[]byte) []byte {
+	out := make([]byte, outLen)
+	if len(parts) == 1 {
+		blake3.DeriveKey(out, context, parts[0])
+		return out
+	}
 	total := 0
 	for _, p := range parts {
 		total += len(p)
 	}
-	ikm := make([]byte, 0, total)
+	var stack [256]byte
+	var ikm []byte
+	if total <= len(stack) {
+		ikm = stack[:0]
+	} else {
+		ikm = make([]byte, 0, total)
+	}
 	for _, p := range parts {
 		ikm = append(ikm, p...)
 	}
-	out := make([]byte, outLen)
 	blake3.DeriveKey(out, context, ikm)
 	Zeroize(ikm)
 	return out
@@ -154,13 +163,8 @@ func UserID(uPSK []byte) [UserIDSize]byte {
 
 // MakeNonce computes iv XOR u96le(seq) (RFC 8446 §5.3 style).
 func MakeNonce(iv [NonceSize]byte, seq uint64) [NonceSize]byte {
-	var seqBuf [NonceSize]byte
-	binary.LittleEndian.PutUint64(seqBuf[:8], seq)
-	var out [NonceSize]byte
-	for i := range out {
-		out[i] = iv[i] ^ seqBuf[i]
-	}
-	return out
+	binary.LittleEndian.PutUint64(iv[:8], binary.LittleEndian.Uint64(iv[:8])^seq)
+	return iv
 }
 
 // Rekey advances a symmetric traffic key and IV via a one-way BLAKE3 ratchet.
@@ -213,14 +217,6 @@ func GeneratePSK() ([PSKSize]byte, error) {
 		return psk, err
 	}
 	return psk, nil
-}
-
-func RandomBytes(n int) ([]byte, error) {
-	b := make([]byte, n)
-	if _, err := io.ReadFull(rand.Reader, b); err != nil {
-		return nil, err
-	}
-	return b, nil
 }
 
 func EncodeKey(b []byte) string {

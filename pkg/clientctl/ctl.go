@@ -8,7 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,39 +22,62 @@ import (
 
 const maxLogLines = 120
 
-// LogRing keeps the latest N sanitized log lines in memory for GUI inspection.
+// LogRing keeps the latest N sanitized log lines in a circular buffer for GUI inspection.
 type LogRing struct {
 	mu    sync.Mutex
-	lines []string
+	ring  [maxLogLines]string
+	head  int
+	count int
 }
 
 func (l *LogRing) Add(line string) {
 	line = strings.TrimSpace(line)
-	if line == "" || strings.Contains(line, "veil22://") {
+	if line == "" || strings.Contains(strings.ToLower(line), "veil22://") {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.lines) >= maxLogLines {
-		copy(l.lines, l.lines[1:])
-		l.lines[len(l.lines)-1] = line
-		return
+	l.ring[l.head] = line
+	l.head = (l.head + 1) % maxLogLines
+	if l.count < maxLogLines {
+		l.count++
 	}
-	l.lines = append(l.lines, line)
+	l.mu.Unlock()
 }
 
 func (l *LogRing) Clear() {
 	l.mu.Lock()
-	l.lines = l.lines[:0]
+	clear(l.ring[:])
+	l.head = 0
+	l.count = 0
 	l.mu.Unlock()
 }
 
 func (l *LogRing) Snapshot() []string {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	out := make([]string, len(l.lines))
-	copy(out, l.lines)
+	out := make([]string, l.count)
+	start := (l.head - l.count + maxLogLines) % maxLogLines
+	for i := 0; i < l.count; i++ {
+		out[i] = l.ring[(start+i)%maxLogLines]
+	}
+	l.mu.Unlock()
 	return out
+}
+
+// readMemBytesLockFree reads live heap + stack footprint without runtime.ReadMemStats STW pause.
+func readMemBytesLockFree() uint64 {
+	samples := [3]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
+		{Name: "/memory/classes/heap/stacks:bytes"},
+	}
+	metrics.Read(samples[:])
+	var total uint64
+	for _, s := range samples {
+		if s.Value.Kind() == metrics.KindUint64 {
+			total += s.Value.Uint64()
+		}
+	}
+	return total
 }
 
 type Meta struct {
@@ -122,6 +145,7 @@ type Server struct {
 	token   string
 	started time.Time
 	onStop  func()
+	rulesMu sync.Mutex
 	httpSrv *http.Server
 	ln      net.Listener
 }
@@ -162,6 +186,9 @@ func Start(listenAddr, token string, meta Meta, pool *mux.Pool, counter *stats.C
 	s.httpSrv = &http.Server{
 		Handler:           hm,
 		ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	go func() { _ = s.httpSrv.Serve(ln) }()
 	return s, nil
@@ -180,9 +207,13 @@ func (s *Server) Close() error {
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
 		if s.token != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -197,15 +228,20 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	snap := s.counter.Snapshot()
 	directCnt, proxyCnt, rejectCnt, tcpCnt, udpCnt := s.router.CountsDetailed()
 	v4Cnt, v6Cnt := router.TableStats()
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	var sessions, activeStreams int
+	var pingMs int64
+	if s.pool != nil {
+		sessions = s.pool.SessionCount()
+		activeStreams = s.pool.ActiveStreams()
+		pingMs = s.pool.LastPingMs()
+	}
 	resp := StatusResponse{
 		Meta:            s.meta,
 		Running:         true,
 		UptimeSec:       int64(time.Since(s.started).Seconds()),
-		Sessions:        s.pool.SessionCount(),
-		ActiveStreams:   s.pool.ActiveStreams(),
-		PingMs:          s.pool.LastPingMs(),
+		Sessions:        sessions,
+		ActiveStreams:   activeStreams,
+		PingMs:          pingMs,
 		TxBytes:         snap.TxBytes,
 		RxBytes:         snap.RxBytes,
 		TxRateBps:       snap.TxRateBps,
@@ -218,7 +254,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		RejectConns:     rejectCnt,
 		TCPConns:        tcpCnt,
 		UDPConns:        udpCnt,
-		MemBytes:        ms.HeapInuse + ms.StackInuse,
+		MemBytes:        readMemBytesLockFree(),
 		CNIPv4Ranges:    v4Cnt,
 		CNIPv6Ranges:    v6Cnt,
 		CNDomainCount:   router.DomainStats(),
@@ -236,12 +272,16 @@ func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "route_mode": s.router.Mode().String()})
 		return
 	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	rawMode := strings.TrimSpace(r.URL.Query().Get("mode"))
 	if rawMode == "" && r.Body != nil {
 		var body struct {
 			Mode string `json:"mode"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
 		rawMode = body.Mode
 	}
 	if rawMode == "" {
@@ -289,8 +329,10 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	s.rulesMu.Lock()
 	opts := s.router.Options()
 	if err := json.Unmarshal(body, &opts); err != nil {
+		s.rulesMu.Unlock()
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -298,6 +340,7 @@ func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	if s.router != nil {
 		s.router.SetOptions(opts)
 	}
+	s.rulesMu.Unlock()
 	if s.logs != nil {
 		s.logs.Add(time.Now().Format("15:04:05") + " [rules] reloaded (custom=" + strconv.Itoa(s.router.CustomRuleCount()) +
 			" quic_block=" + strconv.FormatBool(opts.BlockQUIC) +
@@ -333,7 +376,7 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 			host = u.Host
 		}
 	}
-	host = strings.Split(host, "/")[0]
+	host = strings.SplitN(strings.SplitN(host, "/", 2)[0], "?", 2)[0]
 	var target addr.Addr
 	if _, _, err := net.SplitHostPort(host); err == nil {
 		parsed, perr := addr.Parse(host)
@@ -402,6 +445,11 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
+	if s.pool == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "pool unavailable"})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	rtt, err := s.pool.PingNow(ctx)
@@ -473,19 +521,31 @@ func (s *Server) localProxyURL() *url.URL {
 	return u
 }
 
-func probeIPAPI(ctx context.Context, cli *http.Client, endpoint string) (IPCheckResult, bool) {
+func fetchProbe(ctx context.Context, cli *http.Client, endpoint string, maxBytes int64) ([]byte, int64, bool) {
 	t0 := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return IPCheckResult{}, false
+		return nil, 0, false
 	}
 	req.Header.Set("User-Agent", "Veil22/1.2")
 	resp, err := cli.Do(req)
 	if err != nil {
-		return IPCheckResult{}, false
+		return nil, 0, false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
+		return nil, 0, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return nil, 0, false
+	}
+	return raw, time.Since(t0).Milliseconds(), true
+}
+
+func probeIPAPI(ctx context.Context, cli *http.Client, endpoint string) (IPCheckResult, bool) {
+	raw, ms, ok := fetchProbe(ctx, cli, endpoint, 32*1024)
+	if !ok {
 		return IPCheckResult{}, false
 	}
 	var payload struct {
@@ -497,10 +557,7 @@ func probeIPAPI(ctx context.Context, cli *http.Client, endpoint string) (IPCheck
 		ISP         string `json:"isp"`
 		Org         string `json:"org"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 32*1024)).Decode(&payload); err != nil {
-		return IPCheckResult{}, false
-	}
-	if payload.Query == "" || (payload.Status != "" && payload.Status != "success") {
+	if err := json.Unmarshal(raw, &payload); err != nil || payload.Query == "" || (payload.Status != "" && payload.Status != "success") {
 		return IPCheckResult{}, false
 	}
 	org := payload.Org
@@ -508,30 +565,15 @@ func probeIPAPI(ctx context.Context, cli *http.Client, endpoint string) (IPCheck
 		org = payload.ISP
 	}
 	return IPCheckResult{
-		OK:          true,
-		IP:          payload.Query,
-		Country:     payload.Country,
-		CountryCode: strings.ToUpper(payload.CountryCode),
-		City:        payload.City,
-		Org:         org,
-		Source:      "ip-api",
-		LatencyMs:   time.Since(t0).Milliseconds(),
+		OK: true, IP: payload.Query, Country: payload.Country,
+		CountryCode: strings.ToUpper(payload.CountryCode), City: payload.City,
+		Org: org, Source: "ip-api", LatencyMs: ms,
 	}, true
 }
 
 func probeGeoJS(ctx context.Context, cli *http.Client, endpoint string) (IPCheckResult, bool) {
-	t0 := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return IPCheckResult{}, false
-	}
-	req.Header.Set("User-Agent", "Veil22/1.2")
-	resp, err := cli.Do(req)
-	if err != nil {
-		return IPCheckResult{}, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	raw, ms, ok := fetchProbe(ctx, cli, endpoint, 32*1024)
+	if !ok {
 		return IPCheckResult{}, false
 	}
 	var payload struct {
@@ -541,47 +583,25 @@ func probeGeoJS(ctx context.Context, cli *http.Client, endpoint string) (IPCheck
 		City        string `json:"city"`
 		Org         string `json:"organization_name"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 32*1024)).Decode(&payload); err != nil {
-		return IPCheckResult{}, false
-	}
-	if payload.IP == "" {
+	if err := json.Unmarshal(raw, &payload); err != nil || payload.IP == "" {
 		return IPCheckResult{}, false
 	}
 	return IPCheckResult{
-		OK:          true,
-		IP:          payload.IP,
-		Country:     payload.Country,
-		CountryCode: strings.ToUpper(payload.CountryCode),
-		City:        payload.City,
-		Org:         payload.Org,
-		Source:      "geojs",
-		LatencyMs:   time.Since(t0).Milliseconds(),
+		OK: true, IP: payload.IP, Country: payload.Country,
+		CountryCode: strings.ToUpper(payload.CountryCode), City: payload.City,
+		Org: payload.Org, Source: "geojs", LatencyMs: ms,
 	}, true
 }
 
 func probeCFTrace(ctx context.Context, cli *http.Client, endpoint string) (IPCheckResult, bool) {
-	t0 := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return IPCheckResult{}, false
-	}
-	req.Header.Set("User-Agent", "Veil22/1.2")
-	resp, err := cli.Do(req)
-	if err != nil {
-		return IPCheckResult{}, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return IPCheckResult{}, false
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024))
-	if err != nil {
+	raw, ms, ok := fetchProbe(ctx, cli, endpoint, 8*1024)
+	if !ok {
 		return IPCheckResult{}, false
 	}
 	var ip, loc, colo string
 	for _, line := range strings.Split(string(raw), "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok {
+		k, v, has := strings.Cut(strings.TrimSpace(line), "=")
+		if !has {
 			continue
 		}
 		switch k {
@@ -597,17 +617,16 @@ func probeCFTrace(ctx context.Context, cli *http.Client, endpoint string) (IPChe
 		return IPCheckResult{}, false
 	}
 	return IPCheckResult{
-		OK:          true,
-		IP:          ip,
-		Country:     loc,
-		CountryCode: loc,
-		City:        colo,
-		Source:      "ip.sb",
-		LatencyMs:   time.Since(t0).Milliseconds(),
+		OK: true, IP: ip, Country: loc, CountryCode: loc,
+		City: colo, Source: "ip.sb", LatencyMs: ms,
 	}, true
 }
 
 func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	if s.onStop != nil {
 		go s.onStop()

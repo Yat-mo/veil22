@@ -2,6 +2,7 @@ package mux
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -90,10 +91,6 @@ func NewPool(cfg PoolConfig) *Pool {
 	return p
 }
 
-func (p *Pool) CurrentScheme() *padding.Scheme {
-	return p.scheme.Load()
-}
-
 func (p *Pool) SessionCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -162,6 +159,14 @@ func (p *Pool) OpenUDP(ctx context.Context, target addr.Addr) (*Stream, error) {
 	return p.open(ctx, ProtoUDP, target, nil)
 }
 
+func shouldDropSessionOnOpenErr(err error) bool {
+	if err == nil || errors.Is(err, ErrMaxStreams) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var remoteErr *RemoteOpenError
+	return !errors.As(err, &remoteErr)
+}
+
 func (p *Pool) open(ctx context.Context, proto byte, target addr.Addr, earlyData []byte) (*Stream, error) {
 	// Try reusing an existing session (LIFO: highest PoolSeq first).
 	if sess := p.pickSession(); sess != nil {
@@ -169,7 +174,11 @@ func (p *Pool) open(ctx context.Context, proto byte, target addr.Addr, earlyData
 		if err == nil {
 			return st, nil
 		}
-		if err != ErrMaxStreams && sess.ActiveStreams() == 0 {
+		var remoteErr *RemoteOpenError
+		if errors.As(err, &remoteErr) || errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		if shouldDropSessionOnOpenErr(err) && sess.ActiveStreams() == 0 {
 			_ = sess.Close()
 			p.removeSession(sess)
 		}
@@ -183,7 +192,11 @@ func (p *Pool) open(ctx context.Context, proto byte, target addr.Addr, earlyData
 		if err == nil {
 			return st, nil
 		}
-		if err != ErrMaxStreams && sess.ActiveStreams() == 0 {
+		var remoteErr *RemoteOpenError
+		if errors.As(err, &remoteErr) || errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		if shouldDropSessionOnOpenErr(err) && sess.ActiveStreams() == 0 {
 			_ = sess.Close()
 			p.removeSession(sess)
 		}
@@ -196,7 +209,7 @@ func (p *Pool) open(ctx context.Context, proto byte, target addr.Addr, earlyData
 	}
 	st, err := sess.OpenStream(ctx, proto, target, earlyData)
 	if err != nil {
-		if sess.ActiveStreams() == 0 {
+		if shouldDropSessionOnOpenErr(err) && sess.ActiveStreams() == 0 {
 			_ = sess.Close()
 			p.removeSession(sess)
 		}
@@ -208,45 +221,47 @@ func (p *Pool) open(ctx context.Context, proto byte, target addr.Addr, earlyData
 func (p *Pool) pickSession() *Session {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
+	if p.closed || len(p.sessions) == 0 {
 		return nil
 	}
-	var alive []*Session
-	var eligible []*Session
+	// In-place dead compaction with zero allocations and tail pointer clearing.
+	aliveN := 0
 	for _, s := range p.sessions {
-		if s.IsClosed() {
-			continue
-		}
-		alive = append(alive, s)
-		if s.ActiveStreams() < p.cfg.MaxStreamsPerSession {
-			eligible = append(eligible, s)
+		if !s.IsClosed() {
+			p.sessions[aliveN] = s
+			aliveN++
 		}
 	}
-	p.sessions = alive
-	if len(eligible) == 0 {
+	clear(p.sessions[aliveN:])
+	p.sessions = p.sessions[:aliveN]
+	if aliveN == 0 {
 		return nil
 	}
-	// Multi-connection striping mode: open up to PoolConnections parallel outer sessions
-	// and distribute streams across them to avoid per-TCP-flow throttling & HOL blocking.
+	maxSt := p.cfg.MaxStreamsPerSession
 	if p.cfg.PoolConnections > 1 {
-		if len(alive) < p.cfg.PoolConnections {
+		if aliveN < p.cfg.PoolConnections {
 			return nil
 		}
-		// Pick least-loaded session, tie-breaking by round-robin cursor.
-		start := int(p.rrCursor.Add(1) % uint64(len(eligible)))
-		best := eligible[start]
-		for i := 1; i < len(eligible); i++ {
-			cand := eligible[(start+i)%len(eligible)]
-			if cand.ActiveStreams() < best.ActiveStreams() {
+		start := int(p.rrCursor.Add(1) % uint64(aliveN))
+		var best *Session
+		bestLoad := 0
+		for i := 0; i < aliveN; i++ {
+			cand := p.sessions[(start+i)%aliveN]
+			load := cand.ActiveStreams()
+			if load >= maxSt {
+				continue
+			}
+			if best == nil || load < bestLoad {
 				best = cand
+				bestLoad = load
 			}
 		}
 		return best
 	}
-	// Single-session LIFO reuse (prefer newest session).
-	best := eligible[0]
-	for _, s := range eligible[1:] {
-		if s.PoolSeq() > best.PoolSeq() {
+	// Single-session LIFO reuse (prefer newest eligible session).
+	var best *Session
+	for _, s := range p.sessions {
+		if s.ActiveStreams() < maxSt && (best == nil || s.PoolSeq() > best.PoolSeq()) {
 			best = s
 		}
 	}
@@ -263,8 +278,8 @@ func (p *Pool) dialSession(ctx context.Context) (*Session, error) {
 		p.scheme.Store(updated)
 		cur = updated
 	}
-	var sess *Session
-	sess = NewSession(rc, SessionOptions{
+	var sessPtr atomic.Pointer[Session]
+	sess := NewSession(rc, SessionOptions{
 		IsClient:         true,
 		PaddingScheme:    cur,
 		InnerTLSShaping:  p.cfg.InnerTLSShaping,
@@ -277,13 +292,16 @@ func (p *Pool) dialSession(ctx context.Context) (*Session, error) {
 			p.scheme.Store(sc)
 		},
 		OnClose: func() {
-			p.removeSession(sess)
+			if s := sessPtr.Load(); s != nil {
+				p.removeSession(s)
+			}
 		},
 	})
 	sess.SetPoolSeq(p.seq.Add(1))
+	sessPtr.Store(sess)
 
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || sess.IsClosed() {
 		p.mu.Unlock()
 		_ = sess.Close()
 		return nil, ErrSessionClosed
@@ -298,7 +316,10 @@ func (p *Pool) removeSession(target *Session) {
 	defer p.mu.Unlock()
 	for i, s := range p.sessions {
 		if s == target {
-			p.sessions = append(p.sessions[:i], p.sessions[i+1:]...)
+			last := len(p.sessions) - 1
+			copy(p.sessions[i:], p.sessions[i+1:])
+			p.sessions[last] = nil
+			p.sessions = p.sessions[:last]
 			return
 		}
 	}
@@ -365,21 +386,35 @@ func (p *Pool) cleanupIdle() {
 			idle = append(idle, s)
 		}
 	}
+	clear(p.sessions[len(alive):])
 	p.sessions = alive
-	p.mu.Unlock()
 
 	// Sort newest -> oldest so we keep the newest MinIdleSessions and evict the oldest.
 	sort.Slice(idle, func(i, j int) bool {
 		return idle[i].PoolSeq() > idle[j].PoolSeq()
 	})
+	var evict []*Session
 	for i, s := range idle {
 		if i < p.cfg.MinIdleSessions {
 			continue
 		}
-		if now.Sub(s.IdleSince()) >= p.cfg.IdleTimeout {
-			_ = s.CloseGraceful()
-			p.removeSession(s)
+		if now.Sub(s.IdleSince()) >= p.cfg.IdleTimeout && s.ActiveStreams() == 0 {
+			evict = append(evict, s)
+			for k, cur := range p.sessions {
+				if cur == s {
+					last := len(p.sessions) - 1
+					copy(p.sessions[k:], p.sessions[k+1:])
+					p.sessions[last] = nil
+					p.sessions = p.sessions[:last]
+					break
+				}
+			}
 		}
+	}
+	p.mu.Unlock()
+
+	for _, s := range evict {
+		_ = s.CloseGraceful()
 	}
 }
 
@@ -388,23 +423,29 @@ func (p *Pool) pingIdle() {
 	snapshot := append([]*Session(nil), p.sessions...)
 	p.mu.Unlock()
 
+	var wg sync.WaitGroup
 	for _, s := range snapshot {
 		if s.IsClosed() {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if rtt, err := s.Ping(ctx); err != nil {
-			_ = s.Close()
-			p.removeSession(s)
-		} else {
-			ms := rtt.Milliseconds()
-			if ms == 0 && rtt > 0 {
-				ms = 1
+		wg.Add(1)
+		go func(sess *Session) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if rtt, err := sess.Ping(ctx); err != nil {
+				_ = sess.Close()
+				p.removeSession(sess)
+			} else {
+				ms := rtt.Milliseconds()
+				if ms == 0 && rtt > 0 {
+					ms = 1
+				}
+				p.lastPingMs.Store(ms)
 			}
-			p.lastPingMs.Store(ms)
-		}
-		cancel()
+		}(s)
 	}
+	wg.Wait()
 }
 
 func (p *Pool) Close() error {

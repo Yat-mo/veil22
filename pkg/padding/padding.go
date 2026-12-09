@@ -1,14 +1,16 @@
 package padding
 
 import (
-	"crypto/rand"
-	"encoding/binary"
 	"fmt"
+	randv2 "math/rand/v2"
 	"strconv"
 	"strings"
+	"sync"
 
 	vcrypto "veil22/pkg/crypto"
 )
+
+const maxItemsPerRule = 32
 
 // CheckMark represents the "c" checkpoint token inside a padding rule:
 // if no remaining application payload bytes exist at this point, stop
@@ -66,19 +68,46 @@ type Scheme struct {
 	Raw    string
 	Digest [16]byte
 	Stop   uint32
-	rules  map[uint32][]ruleItem
+	rules  [][]ruleItem
+}
+
+var (
+	presetsOnce   sync.Once
+	cachedDefault *Scheme
+	cachedStrict  *Scheme
+	cachedLight   *Scheme
+	cachedOff     *Scheme
+)
+
+func initPresets() {
+	presetsOnce.Do(func() {
+		var err error
+		if cachedDefault, err = Parse(DefaultScheme); err != nil {
+			panic(err)
+		}
+		if cachedStrict, err = Parse(StrictScheme); err != nil {
+			panic(err)
+		}
+		if cachedLight, err = Parse(LightScheme); err != nil {
+			panic(err)
+		}
+		if cachedOff, err = Parse(OffScheme); err != nil {
+			panic(err)
+		}
+	})
 }
 
 func Preset(name string) (*Scheme, error) {
+	initPresets()
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "default", "balanced":
-		return Parse(DefaultScheme)
+		return cachedDefault, nil
 	case "strict", "heavy":
-		return Parse(StrictScheme)
+		return cachedStrict, nil
 	case "light", "relay":
-		return Parse(LightScheme)
+		return cachedLight, nil
 	case "off", "none":
-		return Parse(OffScheme)
+		return cachedOff, nil
 	default:
 		// Allow passing raw inline scheme directly.
 		if strings.Contains(name, "stop=") {
@@ -89,11 +118,8 @@ func Preset(name string) (*Scheme, error) {
 }
 
 func MustDefault() *Scheme {
-	s, err := Parse(DefaultScheme)
-	if err != nil {
-		panic(err)
-	}
-	return s
+	initPresets()
+	return cachedDefault
 }
 
 func Parse(raw string) (*Scheme, error) {
@@ -101,10 +127,7 @@ func Parse(raw string) (*Scheme, error) {
 	if raw == "" {
 		return nil, fmt.Errorf("empty padding scheme")
 	}
-	s := &Scheme{
-		Raw:   raw,
-		rules: make(map[uint32][]ruleItem),
-	}
+	s := &Scheme{Raw: raw}
 	sum := vcrypto.Sum256([]byte(raw))
 	copy(s.Digest[:], sum[:16])
 
@@ -139,6 +162,9 @@ func Parse(raw string) (*Scheme, error) {
 			if tok == "" {
 				continue
 			}
+			if len(items) >= maxItemsPerRule {
+				return nil, fmt.Errorf("too many items in padding line %q (max %d)", line, maxItemsPerRule)
+			}
 			if tok == "c" {
 				items = append(items, ruleItem{check: true})
 				continue
@@ -149,7 +175,7 @@ func Parse(raw string) (*Scheme, error) {
 			}
 			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
 			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
-			if err1 != nil || err2 != nil || lo < 0 || hi < 0 || hi > 16000 {
+			if err1 != nil || err2 != nil || lo < 0 || hi < 0 || lo > 16000 || hi > 16000 {
 				return nil, fmt.Errorf("invalid range bounds %q", tok)
 			}
 			if lo > hi {
@@ -158,7 +184,12 @@ func Parse(raw string) (*Scheme, error) {
 			items = append(items, ruleItem{min: lo, max: hi})
 		}
 		if len(items) > 0 {
-			s.rules[uint32(idx)] = items
+			if idx >= len(s.rules) {
+				grown := make([][]ruleItem, idx+1)
+				copy(grown, s.rules)
+				s.rules = grown
+			}
+			s.rules[idx] = items
 		}
 	}
 	if !hasStop {
@@ -167,14 +198,12 @@ func Parse(raw string) (*Scheme, error) {
 	return s, nil
 }
 
-// SwitchPaddingLen returns a cryptographically random padding length for pkt 0
-// (ClientSwitch / ServerSwitch).
+// SwitchPaddingLen returns a CSPRNG random padding length for pkt 0 (ClientSwitch / ServerSwitch).
 func (s *Scheme) SwitchPaddingLen() int {
-	if s == nil {
+	if s == nil || len(s.rules) == 0 {
 		return RandRange(64, 256)
 	}
-	items := s.rules[0]
-	for _, it := range items {
+	for _, it := range s.rules[0] {
 		if !it.check {
 			return RandRange(it.min, it.max)
 		}
@@ -185,11 +214,11 @@ func (s *Scheme) SwitchPaddingLen() int {
 // RecordSizes returns target outer record plaintext sizes (and CheckMark entries)
 // for the given 1-based post-switch packet counter. Returns nil if no rule applies.
 func (s *Scheme) RecordSizes(pkt uint32) []int {
-	if s == nil || pkt >= s.Stop {
+	if s == nil || pkt >= s.Stop || int(pkt) >= len(s.rules) {
 		return nil
 	}
-	items, ok := s.rules[pkt]
-	if !ok {
+	items := s.rules[pkt]
+	if len(items) == 0 {
 		return nil
 	}
 	out := make([]int, 0, len(items))
@@ -247,22 +276,15 @@ func SplitInnerTLSHandshake(total int) []int {
 	return out
 }
 
-// RandRange returns a uniform integer in [minVal, maxVal] (inclusive) using crypto/rand.
+// RandRange returns a uniform integer in [minVal, maxVal] (inclusive) using
+// Go's runtime-seeded ChaCha8 CSPRNG (math/rand/v2) without per-call OS syscalls.
 func RandRange(minVal, maxVal int) int {
 	if maxVal <= minVal {
 		return minVal
 	}
-	span := uint64(maxVal - minVal + 1)
-	// Rejection sampling to avoid modulo bias.
-	limit := (^uint64(0) / span) * span
-	var buf [8]byte
-	for {
-		if _, err := rand.Read(buf[:]); err != nil {
-			return minVal
-		}
-		v := binary.LittleEndian.Uint64(buf[:])
-		if v < limit {
-			return minVal + int(v%span)
-		}
+	span := uint64(maxVal) - uint64(minVal) + 1
+	if span == 0 { // full uint64 range (MinInt..MaxInt)
+		return int(randv2.Uint64())
 	}
+	return int(uint64(minVal) + randv2.Uint64N(span))
 }

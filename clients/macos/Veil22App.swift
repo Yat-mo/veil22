@@ -1,25 +1,14 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Quick Menu Bar Popover (Alma Minimal × 3-Way Mode Switcher + Jump to Main Window)
+// MARK: - Quick Menu Bar Popover
 
 struct PopoverView: View {
     @ObservedObject var ctl: VeilController
 
-    private var dotColor: Color {
-        switch ctl.phase {
-        case .running:  return AlmaTheme.statusOk
-        case .starting: return AlmaTheme.warn
-        case .stopped:  return AlmaTheme.fgMuted.opacity(0.5)
-        case .failed:   return AlmaTheme.danger
-        }
-    }
-
     private var statusText: String {
         switch ctl.phase {
-        case .running:
-            if let up = ctl.status?.uptime_sec { return formatShortUptime(up) }
-            return "已連線"
+        case .running:  return ctl.status.map { formatShortUptime($0.uptime_sec) } ?? "已連線"
         case .starting: return "連線中…"
         case .stopped:  return "未連線"
         case .failed:   return "異常"
@@ -31,19 +20,9 @@ struct PopoverView: View {
             VStack(spacing: 10) {
                 headerBar
                 heroCard
-                OutboundModeBar(currentMode: ctl.settings.routeMode, compact: true) { mode in
-                    ctl.setRouteMode(mode)
-                }
+                OutboundModeBar(currentMode: ctl.settings.routeMode, compact: true) { ctl.setRouteMode($0) }
                 if case .failed(let msg) = ctl.phase {
-                    Text(msg)
-                        .font(.system(size: 11))
-                        .foregroundColor(AlmaTheme.danger)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(AlmaTheme.danger.opacity(0.10))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    ErrorBanner(message: msg, compact: true)
                 }
                 if ctl.phase == .running {
                     statsStrip
@@ -54,15 +33,7 @@ struct PopoverView: View {
             .padding(13)
 
             if let t = ctl.toast {
-                Text(t)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(AlmaTheme.primaryFg)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(AlmaTheme.fg.opacity(0.92))
-                    .clipShape(Capsule())
-                    .padding(.bottom, 10)
-                    .allowsHitTesting(false)
+                ToastPill(text: t, compact: true)
             }
         }
         .frame(width: 318)
@@ -72,39 +43,19 @@ struct PopoverView: View {
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            if let ns = cachedEmblemImage {
-                Image(nsImage: ns)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 22, height: 22)
-                    .clipShape(Circle())
-            }
+            EmblemBadge(size: 22)
             Text("Veil22")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(AlmaTheme.fg)
-
             Spacer()
-
             HStack(spacing: 5) {
-                Circle().fill(dotColor).frame(width: 6, height: 6)
+                PhaseDot(phase: ctl.phase, size: 6)
                 Text(statusText)
                     .font(.system(size: 11, weight: .medium))
                     .monospacedDigit()
                     .foregroundColor(ctl.phase == .stopped ? AlmaTheme.fgMuted : AlmaTheme.fgSub)
             }
-
-            Button(action: { ctl.onOpenMainWindow?() }) {
-                Image(systemName: "macwindow")
-                    .font(.system(size: 11))
-                    .foregroundColor(AlmaTheme.fgSub)
-                    .frame(width: 24, height: 22)
-                    .background(AlmaTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(AlmaTheme.border, lineWidth: 0.9))
-            }
-            .buttonStyle(QuietPressStyle())
-            .help("開啟主視窗")
+            miniIconBtn("macwindow", w: 24, h: 22, r: 6, help: "開啟主視窗") { ctl.onOpenMainWindow?() }
         }
     }
 
@@ -120,7 +71,6 @@ struct PopoverView: View {
                         .foregroundColor(AlmaTheme.fg)
                         .lineLimit(1)
                 }
-
                 if let p = ctl.selectedProfile {
                     Text(verbatim: p.sni.isEmpty ? p.server : "\(p.server) · \(p.sni)")
                         .font(.system(size: 10.2, design: .monospaced))
@@ -148,9 +98,7 @@ struct PopoverView: View {
         .padding(.leading, 13)
         .padding(.trailing, 9)
         .padding(.vertical, 9)
-        .background(AlmaTheme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+        .almaSurface(radius: 12)
     }
 
     private var statsStrip: some View {
@@ -172,16 +120,13 @@ struct PopoverView: View {
                     .foregroundColor(ctl.pingMs.map { delayColor($0) } ?? AlmaTheme.primary)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
-                    .background(AlmaTheme.muted)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .almaSurface(fill: AlmaTheme.muted, radius: 6, stroke: nil)
             }
             .buttonStyle(QuietPressStyle())
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 7.5)
-        .background(AlmaTheme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
+        .almaSurface(radius: 10)
     }
 
     private var nodeSection: some View {
@@ -205,29 +150,21 @@ struct PopoverView: View {
             }
             .padding(.horizontal, 2)
 
-            if ctl.settings.profiles.isEmpty {
-                Text("尚無節點")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(AlmaTheme.fgMuted)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 15)
-                    .background(AlmaTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
-            } else if ctl.settings.profiles.count > 4 {
-                ScrollView(.vertical, showsIndicators: false) {
+            Group {
+                if ctl.settings.profiles.isEmpty {
+                    Text("尚無節點")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(AlmaTheme.fgMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 15)
+                } else if ctl.settings.profiles.count > 4 {
+                    ScrollView(.vertical, showsIndicators: false) { groupedNodeRows }
+                        .frame(height: 170)
+                } else {
                     groupedNodeRows
                 }
-                .frame(height: 170)
-                .background(AlmaTheme.card)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
-            } else {
-                groupedNodeRows
-                    .background(AlmaTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AlmaTheme.border, lineWidth: 1))
             }
+            .almaSurface(radius: 12)
         }
     }
 
@@ -235,13 +172,9 @@ struct PopoverView: View {
         VStack(spacing: 0) {
             ForEach(Array(ctl.settings.profiles.enumerated()), id: \.element.id) { idx, prof in
                 if idx > 0 {
-                    Rectangle()
-                        .fill(AlmaTheme.borderSoft)
-                        .frame(height: 0.75)
-                        .padding(.leading, 30)
+                    Rectangle().fill(AlmaTheme.borderSoft).frame(height: 0.75).padding(.leading, 30)
                 }
                 let selected = (prof.id == ctl.selectedProfile?.id)
-                let delay = ctl.nodeDelays[prof.id]
                 HStack(spacing: 9) {
                     if selected {
                         Circle().fill(AlmaTheme.primary).frame(width: 7, height: 7)
@@ -262,7 +195,7 @@ struct PopoverView: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    if let d = delay, d > 0 {
+                    if let d = ctl.nodeDelays[prof.id], d > 0 {
                         Text("\(d)ms")
                             .font(.system(size: 9.8, weight: .semibold, design: .monospaced))
                             .foregroundColor(delayColor(d))
@@ -282,96 +215,114 @@ struct PopoverView: View {
             StatusChip(label: "系統代理", active: ctl.systemProxyActive, disabled: !canProxy) {
                 ctl.setSystemProxy(!ctl.systemProxyActive)
             }
-
-            Button(action: { ctl.copyTerminalEnv() }) {
-                Image(systemName: "terminal")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(AlmaTheme.fgSub)
-                    .frame(width: 26, height: 23)
-                    .background(AlmaTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(AlmaTheme.border, lineWidth: 0.9))
-            }
-            .buttonStyle(QuietPressStyle())
-            .help("複製終端機代理指令")
-
-            Button(action: {
+            miniIconBtn("terminal", w: 26, h: 23, r: 7, help: "複製終端機代理指令") { ctl.copyTerminalEnv() }
+            miniIconBtn("arrow.triangle.branch", w: 26, h: 23, r: 7, help: "分流規則") {
                 ctl.activeTab = .rules
                 ctl.onOpenMainWindow?()
-            }) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(AlmaTheme.fgSub)
-                    .frame(width: 26, height: 23)
-                    .background(AlmaTheme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(AlmaTheme.border, lineWidth: 0.9))
             }
-            .buttonStyle(QuietPressStyle())
-            .help("分流規則")
-
             Spacer()
-
             Button("主視窗") { ctl.onOpenMainWindow?() }
                 .buttonStyle(QuietPressStyle())
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(AlmaTheme.primary)
-
             Text("·").foregroundColor(AlmaTheme.border)
-
-            Button("結束") {
-                ctl.shutdownForQuit()
-                NSApplication.shared.terminate(nil)
-            }
-            .buttonStyle(QuietPressStyle())
-            .font(.system(size: 11))
-            .foregroundColor(AlmaTheme.fgMuted)
+            Button("結束") { NSApplication.shared.terminate(nil) }
+                .buttonStyle(QuietPressStyle())
+                .font(.system(size: 11))
+                .foregroundColor(AlmaTheme.fgMuted)
         }
+    }
+
+    private func miniIconBtn(_ icon: String, w: CGFloat, h: CGFloat, r: CGFloat, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 10.5))
+                .foregroundColor(AlmaTheme.fgSub)
+                .frame(width: w, height: h)
+                .almaSurface(radius: r, lineWidth: 0.9)
+        }
+        .buttonStyle(QuietPressStyle())
+        .help(help)
     }
 }
 
-// MARK: - AppDelegate (Main Desktop Window + Menu Bar StatusItem & Popover)
+// MARK: - AppDelegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var mainWindow: NSWindow?
     private let controller = VeilController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installMainMenu()
         applyTheme(controller.settings.themeMode)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         updateMenuBarIcon(.stopped)
-
         if let btn = statusItem.button {
             btn.action = #selector(togglePopover)
             btn.target = self
         }
 
-        controller.onStateChange = { [weak self] phase in
-            self?.updateMenuBarIcon(phase)
-        }
+        controller.onStateChange = { [weak self] in self?.updateMenuBarIcon($0) }
         controller.onOpenMainWindow = { [weak self] in
             self?.popover?.performClose(nil)
             self?.showMainWindow()
         }
-        controller.onThemeChange = { [weak self] mode in
-            self?.applyTheme(mode)
-        }
+        controller.onThemeChange = { [weak self] in self?.applyTheme($0) }
 
         let pop = NSPopover()
         pop.behavior = .transient
+        pop.delegate = self
         pop.contentViewController = NSHostingController(rootView: PopoverView(ctl: controller))
         popover = pop
 
-        // Open main window on launch unless started with --background
         if CommandLine.arguments.contains("--background") {
             NSApp.setActivationPolicy(.accessory)
+            syncVisibility()
         } else {
             showMainWindow()
         }
+    }
+
+    /// Standard macOS menu bar so Cmd+C/V/X/A/Z/W/Q work in standalone swiftc-built binary.
+    private func installMainMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Veil22")
+        appMenu.addItem(withTitle: "隱藏 Veil22", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "結束 Veil22", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "編輯")
+        editMenu.addItem(withTitle: "還原", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪下", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "複製", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "貼上", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全選", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        main.addItem(editItem)
+
+        let winItem = NSMenuItem()
+        let winMenu = NSMenu(title: "視窗")
+        winMenu.addItem(withTitle: "關閉視窗", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winItem.submenu = winMenu
+        main.addItem(winItem)
+
+        NSApp.mainMenu = main
+    }
+
+    private func syncVisibility() {
+        let winVisible = mainWindow.map { $0.isVisible && !$0.isMiniaturized } ?? false
+        controller.setUIVisible(winVisible || (popover?.isShown ?? false))
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -384,18 +335,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // Hide quietly to menu bar just like Bettbox on macOS
         sender.orderOut(nil)
         NSApp.setActivationPolicy(.accessory)
+        syncVisibility()
         return false
     }
 
+    func windowDidMiniaturize(_ notification: Notification) { syncVisibility() }
+    func windowDidDeminiaturize(_ notification: Notification) { syncVisibility() }
+    func popoverDidShow(_ notification: Notification) { syncVisibility() }
+    func popoverDidClose(_ notification: Notification) { syncVisibility() }
+
     private func applyTheme(_ mode: String) {
-        switch mode {
-        case "light": NSApp.appearance = NSAppearance(named: .aqua)
-        case "dark":  NSApp.appearance = NSAppearance(named: .darkAqua)
-        default:      NSApp.appearance = nil
-        }
+        NSApp.appearance = mode == "light" ? NSAppearance(named: .aqua)
+            : (mode == "dark" ? NSAppearance(named: .darkAqua) : nil)
     }
 
     private func updateMenuBarIcon(_ phase: ConnectionPhase) {
@@ -425,6 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         mainWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        syncVisibility()
     }
 
     @objc private func togglePopover() {
@@ -444,6 +398,8 @@ enum Veil22Main {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
-        app.run()
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 }

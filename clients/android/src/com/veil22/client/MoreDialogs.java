@@ -1,5 +1,6 @@
 package com.veil22.client;
 
+import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -8,7 +9,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -37,7 +37,6 @@ final class MoreDialogs {
         NodeStore store();
         int dp(int v);
         int dialogTheme();
-        GradientDrawable roundBg(int fill, float radiusDp, int strokeColor, float strokeDp);
         Drawable rippleBg(int fill, float radiusDp, int strokeColor, float strokeDp);
         EditText makeInput(String hint, String initial, boolean mono);
         void styleDialog(AlertDialog dlg, int posColor);
@@ -60,6 +59,12 @@ final class MoreDialogs {
 
     private static void gap(Host h, LinearLayout box, int dp) {
         box.addView(new View(h.ctx()), new LinearLayout.LayoutParams(1, h.dp(dp)));
+    }
+
+    private static void copyText(Host h, String label, String text, String toastMsg) {
+        ClipboardManager cm = (ClipboardManager) h.ctx().getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText(label, text));
+        h.toast(toastMsg);
     }
 
     // ------------------------------------------------------------------ Nodes
@@ -112,11 +117,12 @@ final class MoreDialogs {
                 .setView(box)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("儲存", (d, w) -> {
-                    if (h.store().updateNode(n.id, uriEt.getText().toString(), nameEt.getText().toString())) {
-                        h.toast("已更新：" + nameEt.getText().toString().trim());
+                    NodeStore.Node updated = h.store().updateNode(n.id, uriEt.getText().toString(), nameEt.getText().toString());
+                    if (updated != null) {
+                        h.toast("已更新：" + updated.name);
                         h.onNodesChanged();
                     } else {
-                        h.toast("連結需以 veil22:// 開頭");
+                        h.toast("無效的 veil22:// 連結（需含埠號與金鑰）");
                     }
                 })
                 .create();
@@ -135,15 +141,13 @@ final class MoreDialogs {
         h.styleDialog(dlg, h.pal().danger);
     }
 
-    static void showNodeActions(Host h, NodeStore.Node n, boolean active) {
+    static void showNodeActions(Host h, NodeStore.Node n) {
         AlertDialog dlg = builder(h, n.name)
                 .setItems(new String[]{"編輯節點", "複製 veil22:// 連結", "刪除節點"}, (d, which) -> {
                     if (which == 0) {
                         showEditNode(h, n);
                     } else if (which == 1) {
-                        ClipboardManager cm = (ClipboardManager) h.ctx().getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("veil22", n.uri));
-                        h.toast("已複製連結");
+                        copyText(h, "veil22", n.uri, "已複製連結");
                     } else {
                         confirmDeleteNode(h, n);
                     }
@@ -207,44 +211,6 @@ final class MoreDialogs {
         h.styleDialog(dlg, h.pal().primary);
     }
 
-    static void showTestUrlDialog(Host h) {
-        NodeStore st = h.store();
-        String[][] presets = NodeStore.PRESET_TEST_URLS;
-        String[] items = new String[presets.length + 1];
-        for (int i = 0; i < presets.length; i++) items[i] = presets[i][0] + "  ·  " + presets[i][1];
-        items[presets.length] = "自訂網址…";
-
-        AlertDialog dlg = builder(h, "測速網址")
-                .setItems(items, (d, which) -> {
-                    if (which < presets.length) {
-                        st.setTestUrl(presets[which][1]);
-                        h.onSettingsChanged();
-                        h.toast("已設為 " + presets[which][0]);
-                    } else {
-                        LinearLayout box = column(h);
-                        EditText et = h.makeInput("https://...", st.getTestUrl(), true);
-                        et.setSingleLine(true);
-                        box.addView(et);
-                        AlertDialog custom = builder(h, "自訂測速網址")
-                                .setView(box)
-                                .setNegativeButton("取消", null)
-                                .setPositiveButton("儲存", (dd, w) -> {
-                                    String v = et.getText().toString().trim();
-                                    if (v.startsWith("http://") || v.startsWith("https://")) {
-                                        st.setTestUrl(v);
-                                        h.onSettingsChanged();
-                                    } else {
-                                        h.toast("需以 http(s):// 開頭");
-                                    }
-                                })
-                                .create();
-                        h.styleDialog(custom, h.pal().primary);
-                    }
-                })
-                .create();
-        h.styleDialog(dlg, h.pal().primary);
-    }
-
     // ------------------------------------------------------------------ Settings
 
     static void showPortDialog(Host h) {
@@ -300,7 +266,9 @@ final class MoreDialogs {
             }
             Collections.sort(apps, (a, b) -> a[0].compareToIgnoreCase(b[0]));
 
-            ((android.app.Activity) ctx).runOnUiThread(() -> {
+            Activity act = (Activity) ctx;
+            act.runOnUiThread(() -> {
+                if (act.isFinishing() || act.isDestroyed()) return;
                 final NodeStore st = h.store();
                 LinearLayout box = column(h);
                 box.setPadding(h.dp(16), h.dp(10), h.dp(16), h.dp(6));
@@ -356,9 +324,12 @@ final class MoreDialogs {
                         .setView(box)
                         .setNegativeButton("取消", null)
                         .setPositiveButton("儲存", (d, w) -> {
-                            Set<String> picked = new HashSet<>();
+                            // Preserve previously saved non-launcher packages (e.g. from backup JSON).
+                            Set<String> picked = new HashSet<>(chosen);
                             for (int i = 0; i < apps.size(); i++) {
-                                if (lv.isItemChecked(i)) picked.add(apps.get(i)[1]);
+                                String pkg = apps.get(i)[1];
+                                if (lv.isItemChecked(i)) picked.add(pkg);
+                                else picked.remove(pkg);
                             }
                             st.setPerAppMode(modeKeys[modeSel[0]]);
                             st.setPerAppPackages(picked);
@@ -390,8 +361,7 @@ final class MoreDialogs {
 
     static void exportBackup(Host h) {
         String json = h.store().exportBackupJson();
-        ClipboardManager cm = (ClipboardManager) h.ctx().getSystemService(Context.CLIPBOARD_SERVICE);
-        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("veil22-backup", json));
+        copyText(h, "veil22-backup", json, "已複製配置 JSON 到剪貼簿");
         Intent send = new Intent(Intent.ACTION_SEND)
                 .setType("text/plain")
                 .putExtra(Intent.EXTRA_SUBJECT, "veil22-backup.json")
@@ -400,7 +370,6 @@ final class MoreDialogs {
             h.ctx().startActivity(Intent.createChooser(send, "匯出 Veil22 配置"));
         } catch (Exception ignored) {
         }
-        h.toast("已複製配置 JSON 到剪貼簿");
     }
 
     static void showBackupImport(Host h) {

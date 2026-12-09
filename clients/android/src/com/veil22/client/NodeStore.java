@@ -33,7 +33,6 @@ public final class NodeStore {
     private static final String KEY_THEME = "theme_mode"; // system | light | dark
     private static final String KEY_IP_MASKED = "ip_masked";
     private static final String KEY_DYNAMIC_COLOR = "dynamic_color";
-    private static final String KEY_TEST_URL = "test_url";
     private static final String KEY_OPT_APPLE = "opt_apple_cn";
     private static final String KEY_OPT_MS = "opt_ms_cn";
     private static final String KEY_OPT_GAMES = "opt_games_cn";
@@ -46,13 +45,6 @@ public final class NodeStore {
     private static final String KEY_PER_APP_MODE = "per_app_mode"; // off | bypass | only
     private static final String KEY_PER_APP_PKGS = "per_app_pkgs";
 
-    public static final String[][] PRESET_TEST_URLS = new String[][]{
-            {"Gstatic", "https://www.gstatic.com/generate_204"},
-            {"Cloudflare", "https://cp.cloudflare.com/generate_204"},
-            {"Apple", "https://www.apple.com/library/test/success.html"},
-            {"Google CN", "https://g.cn/generate_204"},
-    };
-
     private static final class RegionRule {
         final String flag;
         final Pattern pat;
@@ -62,21 +54,25 @@ public final class NodeStore {
         }
     }
 
-    // Aligned with Bettbox assets/scripts/managed.js regionDefinitions
+    // Aligned with Bettbox regionDefinitions; matches HK01/JP02/US1 as well as HK/JP/US.
     private static final RegionRule[] REGION_RULES = new RegionRule[]{
-            new RegionRule("\uD83C\uDDED\uD83C\uDDF0", "\uD83C\uDDED\uD83C\uDDF0|香港|hong\\s*kong|\\bhkg?\\b"),
-            new RegionRule("\uD83C\uDDEF\uD83C\uDDF5", "\uD83C\uDDEF\uD83C\uDDF5|日本|東京|东京|大阪|京都|tokyo|osaka|japan|\\bjpn?\\b"),
-            new RegionRule("\uD83C\uDDFA\uD83C\uDDF8", "\uD83C\uDDFA\uD83C\uDDF8|美國|美国|紐約|纽约|洛杉磯|洛杉矶|舊金山|旧金山|西雅圖|西雅图|聖何塞|圣何塞|silicon|dallas|chicago|america|united\\s*states|\\busa?\\b"),
-            new RegionRule("\uD83C\uDDF8\uD83C\uDDEC", "\uD83C\uDDF8\uD83C\uDDEC|新加坡|獅城|狮城|singapore|\\bsgp?\\b"),
-            new RegionRule("\uD83C\uDDF9\uD83C\uDDFC", "\uD83C\uDDF9\uD83C\uDDFC|台灣|台湾|台北|高雄|taiwan|taipei|\\btwn?\\b"),
-            new RegionRule("\uD83C\uDDF0\uD83C\uDDF7", "\uD83C\uDDF0\uD83C\uDDF7|韓國|韩国|南韓|南韩|首爾|首尔|korea|seoul|\\bkor?\\b|\\bkr\\b"),
-            new RegionRule("\uD83C\uDDEC\uD83C\uDDE7", "\uD83C\uDDEC\uD83C\uDDE7|英國|英国|倫敦|伦敦|london|\\buk\\b|\\bgb\\b"),
-            new RegionRule("\uD83C\uDDE9\uD83C\uDDEA", "\uD83C\uDDE9\uD83C\uDDEA|德國|德国|法蘭克福|法兰克福|frankfurt|germany|\\bde\\b"),
-            new RegionRule("\uD83C\uDDEB\uD83C\uDDF7", "\uD83C\uDDEB\uD83C\uDDF7|法國|法国|巴黎|paris|france|\\bfr\\b"),
-            new RegionRule("\uD83C\uDDF3\uD83C\uDDF1", "\uD83C\uDDF3\uD83C\uDDF1|荷蘭|荷兰|阿姆斯特丹|amsterdam|\\bnl\\b"),
-            new RegionRule("\uD83C\uDDE8\uD83C\uDDE6", "\uD83C\uDDE8\uD83C\uDDE6|加拿大|多倫多|多伦多|溫哥華|温哥华|canada|\\bca\\b"),
-            new RegionRule("\uD83C\uDDE6\uD83C\uDDFA", "\uD83C\uDDE6\uD83C\uDDFA|澳洲|澳大利亞|澳大利亚|雪梨|悉尼|sydney|\\bau\\b"),
+            new RegionRule("\uD83C\uDDED\uD83C\uDDF0", "\uD83C\uDDED\uD83C\uDDF0|香港|hong\\s*kong|(?<![a-z])hkg?(?![a-z])"),
+            new RegionRule("\uD83C\uDDEF\uD83C\uDDF5", "\uD83C\uDDEF\uD83C\uDDF5|日本|東京|东京|大阪|京都|tokyo|osaka|japan|(?<![a-z])jpn?(?![a-z])"),
+            new RegionRule("\uD83C\uDDFA\uD83C\uDDF8", "\uD83C\uDDFA\uD83C\uDDF8|美國|美国|紐約|纽约|洛杉磯|洛杉矶|舊金山|旧金山|西雅圖|西雅图|聖何塞|圣何塞|silicon|dallas|chicago|america|united\\s*states|(?<![a-z])usa?(?![a-z])"),
+            new RegionRule("\uD83C\uDDF8\uD83C\uDDEC", "\uD83C\uDDF8\uD83C\uDDEC|新加坡|獅城|狮城|singapore|(?<![a-z])sgp?(?![a-z])"),
+            new RegionRule("\uD83C\uDDF9\uD83C\uDDFC", "\uD83C\uDDF9\uD83C\uDDFC|台灣|台湾|台北|高雄|taiwan|taipei|(?<![a-z])twn?(?![a-z])"),
+            new RegionRule("\uD83C\uDDF0\uD83C\uDDF7", "\uD83C\uDDF0\uD83C\uDDF7|韓國|韩国|南韓|南韩|首爾|首尔|korea|seoul|(?<![a-z])(?:kor?|kr)(?![a-z])"),
+            new RegionRule("\uD83C\uDDEC\uD83C\uDDE7", "\uD83C\uDDEC\uD83C\uDDE7|英國|英国|倫敦|伦敦|london|(?<![a-z])(?:uk|gb)(?![a-z])"),
+            new RegionRule("\uD83C\uDDE9\uD83C\uDDEA", "\uD83C\uDDE9\uD83C\uDDEA|德國|德国|法蘭克福|法兰克福|frankfurt|germany|(?<![a-z])de(?![a-z])"),
+            new RegionRule("\uD83C\uDDEB\uD83C\uDDF7", "\uD83C\uDDEB\uD83C\uDDF7|法國|法国|巴黎|paris|france|(?<![a-z])fr(?![a-z])"),
+            new RegionRule("\uD83C\uDDF3\uD83C\uDDF1", "\uD83C\uDDF3\uD83C\uDDF1|荷蘭|荷兰|阿姆斯特丹|amsterdam|(?<![a-z])nl(?![a-z])"),
+            new RegionRule("\uD83C\uDDE8\uD83C\uDDE6", "\uD83C\uDDE8\uD83C\uDDE6|加拿大|多倫多|多伦多|溫哥華|温哥华|canada|(?<![a-z])ca(?![a-z])"),
+            new RegionRule("\uD83C\uDDE6\uD83C\uDDFA", "\uD83C\uDDE6\uD83C\uDDFA|澳洲|澳大利亞|澳大利亚|雪梨|悉尼|sydney|(?<![a-z])au(?![a-z])"),
     };
+
+    static boolean hasVeilScheme(String s) {
+        return s != null && s.regionMatches(true, 0, "veil22://", 0, 9);
+    }
 
     public static String detectRegionFlag(String name) {
         if (name == null || name.isEmpty()) return "";
@@ -119,15 +115,29 @@ public final class NodeStore {
                 int end = server.indexOf(']');
                 if (end > 1) return server.substring(1, end);
             }
-            int idx = server.lastIndexOf(':');
-            return idx > 0 ? server.substring(0, idx) : server;
+            int first = server.indexOf(':');
+            int last = server.lastIndexOf(':');
+            if (first != last) return server; // bare IPv6 without port
+            return last > 0 ? server.substring(0, last) : server;
         }
 
         public int portOnly() {
             if (server == null) return 443;
-            int idx = server.lastIndexOf(':');
+            int idx;
+            if (server.startsWith("[")) {
+                int end = server.indexOf(']');
+                if (end < 0 || end + 1 >= server.length() || server.charAt(end + 1) != ':') return 443;
+                idx = end + 1;
+            } else {
+                int first = server.indexOf(':');
+                idx = server.lastIndexOf(':');
+                if (first != idx) return 443; // bare IPv6 without port
+            }
             if (idx > 0 && idx + 1 < server.length()) {
-                try { return Integer.parseInt(server.substring(idx + 1)); } catch (Exception ignored) {}
+                try {
+                    int p = Integer.parseInt(server.substring(idx + 1));
+                    if (p >= 1 && p <= 65535) return p;
+                } catch (Exception ignored) {}
             }
             return 443;
         }
@@ -143,7 +153,7 @@ public final class NodeStore {
         public static Node parseUri(String raw, String customName) {
             if (raw == null) return null;
             String trimmed = raw.trim();
-            if (!trimmed.startsWith("veil22://")) return null;
+            if (!hasVeilScheme(trimmed)) return null;
             try {
                 Uri u = Uri.parse(trimmed);
                 String host = u.getHost();
@@ -151,20 +161,27 @@ public final class NodeStore {
                 if (host == null || host.isEmpty() || user == null || user.isEmpty()) {
                     return null;
                 }
-                int port = u.getPort() > 0 ? u.getPort() : 443;
+                int rawPort = u.getPort();
+                if (rawPort <= 0 || rawPort > 65535) {
+                    return null;
+                }
+                String mode = u.getQueryParameter("mode");
+                String normMode = (mode != null && !mode.isEmpty()) ? mode.toLowerCase(Locale.ROOT) : "phantom-tls";
+                if (!"phantom-tls".equals(normMode) && !"direct-aead".equals(normMode)) {
+                    return null;
+                }
                 Node n = new Node();
                 n.id = UUID.randomUUID().toString();
                 n.uri = trimmed;
                 String fh = (host.contains(":") && !host.startsWith("[")) ? ("[" + host + "]") : host;
-                n.server = fh + ":" + port;
-                String mode = u.getQueryParameter("mode");
-                n.mode = (mode != null && !mode.isEmpty()) ? mode : "phantom-tls";
+                n.server = fh + ":" + rawPort;
+                n.mode = normMode;
                 String sni = u.getQueryParameter("sni");
                 n.sni = sni != null ? sni : "";
                 String cipher = u.getQueryParameter("cipher");
                 n.cipher = (cipher != null && !cipher.isEmpty()) ? cipher : "aes-256-gcm";
                 String pq = u.getQueryParameter("pq");
-                n.pq = !"0".equals(pq);
+                n.pq = !("0".equals(pq) || "false".equalsIgnoreCase(pq));
                 String frag = u.getFragment();
                 if (customName != null && !customName.trim().isEmpty()) {
                     n.name = customName.trim();
@@ -206,6 +223,10 @@ public final class NodeStore {
         }
     }
 
+    private static final Object cacheLock = new Object();
+    private static String cachedNodesJson = null;
+    private static List<Node> cachedNodes = null;
+
     private final Context appCtx;
     private final SharedPreferences sp;
 
@@ -215,22 +236,35 @@ public final class NodeStore {
     }
 
     public List<Node> getNodes() {
-        List<Node> list = new ArrayList<>();
-        try {
-            JSONArray arr = new JSONArray(sp.getString(KEY_NODES, "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                list.add(Node.fromJson(arr.getJSONObject(i)));
+        String raw = sp.getString(KEY_NODES, "[]");
+        synchronized (cacheLock) {
+            if (raw.equals(cachedNodesJson) && cachedNodes != null) {
+                return new ArrayList<>(cachedNodes);
             }
-        } catch (Exception ignored) {
+            List<Node> list = new ArrayList<>();
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    list.add(Node.fromJson(arr.getJSONObject(i)));
+                }
+            } catch (Exception ignored) {
+            }
+            cachedNodesJson = raw;
+            cachedNodes = list;
+            return new ArrayList<>(list);
         }
-        return list;
     }
 
     public void saveNodes(List<Node> nodes) {
         try {
             JSONArray arr = new JSONArray();
             for (Node n : nodes) arr.put(n.toJson());
-            sp.edit().putString(KEY_NODES, arr.toString()).apply();
+            String raw = arr.toString();
+            synchronized (cacheLock) {
+                cachedNodesJson = raw;
+                cachedNodes = new ArrayList<>(nodes);
+            }
+            sp.edit().putString(KEY_NODES, raw).apply();
         } catch (Exception ignored) {
         }
     }
@@ -252,7 +286,7 @@ public final class NodeStore {
         List<String> valid = new ArrayList<>();
         for (String l : lines) {
             String t = l.trim();
-            if (t.startsWith("veil22://")) valid.add(t);
+            if (hasVeilScheme(t)) valid.add(t);
         }
         if (valid.isEmpty()) return added;
         List<Node> list = getNodes();
@@ -273,19 +307,19 @@ public final class NodeStore {
         return added;
     }
 
-    public boolean updateNode(String id, String rawUri, String customName) {
+    public Node updateNode(String id, String rawUri, String customName) {
         Node parsed = Node.parseUri(rawUri, customName);
-        if (parsed == null) return false;
+        if (parsed == null) return null;
         parsed.id = id;
         List<Node> list = getNodes();
         for (int i = 0; i < list.size(); i++) {
             if (list.get(i).id.equals(id)) {
                 list.set(i, parsed);
                 saveNodes(list);
-                return true;
+                return parsed;
             }
         }
-        return false;
+        return null;
     }
 
     public void deleteNode(String id) {
@@ -349,9 +383,6 @@ public final class NodeStore {
 
     public boolean isIpMasked() { return sp.getBoolean(KEY_IP_MASKED, false); }
     public void setIpMasked(boolean v) { sp.edit().putBoolean(KEY_IP_MASKED, v).apply(); }
-
-    public String getTestUrl() { return sp.getString(KEY_TEST_URL, PRESET_TEST_URLS[0][1]); }
-    public void setTestUrl(String u) { sp.edit().putString(KEY_TEST_URL, u).apply(); }
 
     public int getListenPort() { return sp.getInt(KEY_PORT, 10808); }
     public void setListenPort(int p) { sp.edit().putInt(KEY_PORT, Math.max(1024, Math.min(65535, p))).apply(); }
@@ -460,15 +491,28 @@ public final class NodeStore {
 
     public File writeRulesFile() {
         try {
-            File f = new File(appCtx.getFilesDir(), "rules.json");
+            File dir = appCtx.getFilesDir();
+            File tmp = new File(dir, "rules.json.tmp");
+            File f = new File(dir, "rules.json");
             byte[] data = buildRuleOptionsJson().toString().getBytes(StandardCharsets.UTF_8);
-            try (FileOutputStream fos = new FileOutputStream(f)) {
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(data);
             }
             //noinspection ResultOfMethodCallIgnored
-            f.setReadable(false, false);
+            tmp.setReadable(false, false);
             //noinspection ResultOfMethodCallIgnored
-            f.setReadable(true, true);
+            tmp.setReadable(true, true);
+            //noinspection ResultOfMethodCallIgnored
+            tmp.setWritable(false, false);
+            //noinspection ResultOfMethodCallIgnored
+            tmp.setWritable(true, true);
+            if (!tmp.renameTo(f)) {
+                try (FileOutputStream fos = new FileOutputStream(f)) {
+                    fos.write(data);
+                }
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
             return f;
         } catch (Exception e) {
             return null;
@@ -478,8 +522,13 @@ public final class NodeStore {
     public String buildBettboxYaml() {
         Node sel = getSelectedNode();
         String name = (sel != null && sel.name != null && !sel.name.isEmpty()) ? sel.name : "Veil22";
+        String safe = name
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\r", " ")
+                .replace("\n", " ");
         return "proxies:\n"
-                + "  - name: \"" + name.replace("\"", "") + " (Veil22)\"\n"
+                + "  - name: \"" + safe + " (Veil22)\"\n"
                 + "    type: socks5\n"
                 + "    server: 127.0.0.1\n"
                 + "    port: " + getListenPort() + "\n"
@@ -489,7 +538,7 @@ public final class NodeStore {
     public String exportBackupJson() {
         try {
             JSONObject root = new JSONObject();
-            root.put("version", "1.2.0");
+            root.put("version", "1.2.1");
             JSONArray nodes = new JSONArray();
             for (Node n : getNodes()) nodes.put(n.toJson());
             root.put("profiles", nodes);
@@ -500,7 +549,8 @@ public final class NodeStore {
             root.put("stream_win_mb", getStreamWinMB());
             root.put("allow_lan", isAllowLan());
             root.put("theme_mode", getThemeMode());
-            root.put("test_url", getTestUrl());
+            root.put("dynamic_color", isDynamicColor());
+            root.put("ip_masked", isIpMasked());
             root.put("rule_options", buildRuleOptionsJson());
             root.put("per_app_mode", getPerAppMode());
             JSONArray pkgs = new JSONArray();
@@ -521,7 +571,7 @@ public final class NodeStore {
                 List<Node> list = new ArrayList<>();
                 for (int i = 0; i < arr.length(); i++) {
                     Node n = Node.fromJson(arr.getJSONObject(i));
-                    if (n.uri != null && n.uri.startsWith("veil22://")) {
+                    if (hasVeilScheme(n.uri)) {
                         list.add(n);
                         importedNodes++;
                     }
@@ -532,13 +582,21 @@ public final class NodeStore {
                 }
             }
             if (root.has("route_mode")) setRouteMode(root.optString("route_mode", "rule"));
+            else if (root.has("routeMode")) setRouteMode(root.optString("routeMode", "rule"));
             if (root.has("vpn_mode")) setVpnMode(root.optBoolean("vpn_mode", true));
             if (root.has("listen_port")) setListenPort(root.optInt("listen_port", 10808));
+            else if (root.has("listenPort")) setListenPort(root.optInt("listenPort", 10808));
             if (root.has("pool_conns")) setPoolConns(root.optInt("pool_conns", 2));
+            else if (root.has("poolConnections")) setPoolConns(root.optInt("poolConnections", 2));
             if (root.has("stream_win_mb")) setStreamWinMB(root.optInt("stream_win_mb", 8));
+            else if (root.has("streamWindowMB")) setStreamWinMB(root.optInt("streamWindowMB", 8));
             if (root.has("allow_lan")) setAllowLan(root.optBoolean("allow_lan", false));
+            else if (root.has("allowLAN")) setAllowLan(root.optBoolean("allowLAN", false));
             if (root.has("theme_mode")) setThemeMode(root.optString("theme_mode", "system"));
-            if (root.has("test_url")) setTestUrl(root.optString("test_url", PRESET_TEST_URLS[0][1]));
+            else if (root.has("themeMode")) setThemeMode(root.optString("themeMode", "system"));
+            if (root.has("dynamic_color")) setDynamicColor(root.optBoolean("dynamic_color", true));
+            if (root.has("ip_masked")) setIpMasked(root.optBoolean("ip_masked", false));
+            else if (root.has("ipMasked")) setIpMasked(root.optBoolean("ipMasked", false));
 
             JSONObject ro = root.optJSONObject("rule_options");
             if (ro == null) ro = root.optJSONObject("ruleOptions"); // cross-import from macOS backup!

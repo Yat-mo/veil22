@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -14,13 +15,16 @@ const (
 // ReplayFilter is an exact, zero-false-positive anti-replay cache inspired by
 // Shadowsocks 2022 SIP022 §3.1.4 (explicitly avoiding Bloom filters).
 //
-// Callers MUST invoke CheckAndAdd ONLY AFTER AEAD authentication succeeds,
-// preventing unauthenticated floods from filling the cache.
+// Tracks minExpiry so at-capacity rejection while no entry has expired runs in
+// O(1) instead of scanning the entire map under lock.
+// Callers MUST invoke CheckAndAdd ONLY AFTER AEAD authentication succeeds.
 type ReplayFilter struct {
 	mu         sync.Mutex
-	window     time.Duration
+	windowNano int64
 	maxEntries int
 	entries    map[[32]byte]int64 // token -> unix nano expiry
+	peakLen    int
+	minExpiry  int64
 	lastSweep  int64
 }
 
@@ -32,9 +36,10 @@ func NewReplayFilter(window time.Duration, maxEntries int) *ReplayFilter {
 		maxEntries = DefaultReplayMaxEntries
 	}
 	return &ReplayFilter{
-		window:     window,
+		windowNano: window.Nanoseconds(),
 		maxEntries: maxEntries,
-		entries:    make(map[[32]byte]int64, 1024),
+		entries:    make(map[[32]byte]int64, min(maxEntries, 1024)),
+		minExpiry:  math.MaxInt64,
 	}
 }
 
@@ -43,7 +48,10 @@ func NewReplayFilter(window time.Duration, maxEntries int) *ReplayFilter {
 // even after evicting expired entries (fail-closed).
 func (rf *ReplayFilter) CheckAndAdd(token [32]byte, now time.Time) bool {
 	nowNano := now.UnixNano()
-	expiry := nowNano + rf.window.Nanoseconds()
+	expiry := int64(math.MaxInt64)
+	if nowNano <= math.MaxInt64-rf.windowNano {
+		expiry = nowNano + rf.windowNano
+	}
 
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
@@ -52,14 +60,33 @@ func (rf *ReplayFilter) CheckAndAdd(token [32]byte, now time.Time) bool {
 		return false
 	}
 
-	// Amortized sweep every window/2 or when approaching capacity.
-	if nowNano-rf.lastSweep >= rf.window.Nanoseconds()/2 || len(rf.entries) >= rf.maxEntries {
+	// Reset lastSweep on backward wall-clock jump so periodic eviction never stalls.
+	if nowNano < rf.lastSweep {
+		rf.lastSweep = nowNano
+	}
+
+	// Fast O(1) fail-closed rejection when full and earliest expiry is still in the future.
+	atCap := len(rf.entries) >= rf.maxEntries
+	if atCap && nowNano < rf.minExpiry {
+		return false
+	}
+
+	if nowNano >= rf.minExpiry && (atCap || nowNano-rf.lastSweep >= rf.windowNano/2) {
+		nextMin := int64(math.MaxInt64)
 		for k, exp := range rf.entries {
 			if exp <= nowNano {
 				delete(rf.entries, k)
+			} else if exp < nextMin {
+				nextMin = exp
 			}
 		}
+		rf.minExpiry = nextMin
 		rf.lastSweep = nowNano
+		// Release backing memory after large transient spikes.
+		if len(rf.entries) == 0 && rf.peakLen > 16384 {
+			rf.entries = make(map[[32]byte]int64, min(rf.maxEntries, 1024))
+			rf.peakLen = 0
+		}
 	}
 
 	if len(rf.entries) >= rf.maxEntries {
@@ -67,6 +94,12 @@ func (rf *ReplayFilter) CheckAndAdd(token [32]byte, now time.Time) bool {
 	}
 
 	rf.entries[token] = expiry
+	if expiry < rf.minExpiry {
+		rf.minExpiry = expiry
+	}
+	if len(rf.entries) > rf.peakLen {
+		rf.peakLen = len(rf.entries)
+	}
 	return true
 }
 
@@ -74,61 +107,4 @@ func (rf *ReplayFilter) Len() int {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	return len(rf.entries)
-}
-
-// SlidingWindow implements a WireGuard / SIP022 §3.2.4 8128-packet replay window
-// for unordered datagram protocols. Check does not mutate state so callers can
-// verify AEAD tags before calling Add.
-const (
-	swBlockBitLog = 6
-	swBlockBits   = 1 << swBlockBitLog
-	swRingBlocks  = 1 << 7
-	swBlockMask   = swRingBlocks - 1
-	swBitMask     = swBlockBits - 1
-	swWindowSize  = (swRingBlocks - 1) * swBlockBits
-)
-
-type SlidingWindow struct {
-	initialized bool
-	last        uint64
-	ring        [swRingBlocks]uint64
-}
-
-func (w *SlidingWindow) Check(counter uint64) bool {
-	if !w.initialized {
-		return true
-	}
-	if counter > w.last {
-		return true
-	}
-	if w.last-counter >= swWindowSize {
-		return false
-	}
-	block := (counter >> swBlockBitLog) & swBlockMask
-	bit := counter & swBitMask
-	return (w.ring[block]>>bit)&1 == 0
-}
-
-func (w *SlidingWindow) Add(counter uint64) {
-	if !w.initialized {
-		w.initialized = true
-		w.last = counter
-		block := (counter >> swBlockBitLog) & swBlockMask
-		w.ring[block] = 1 << (counter & swBitMask)
-		return
-	}
-	block := counter >> swBlockBitLog
-	if counter > w.last {
-		lastBlock := w.last >> swBlockBitLog
-		diff := block - lastBlock
-		if diff > swRingBlocks {
-			diff = swRingBlocks
-		}
-		for i := uint64(0); i < diff; i++ {
-			lastBlock = (lastBlock + 1) & swBlockMask
-			w.ring[lastBlock] = 0
-		}
-		w.last = counter
-	}
-	w.ring[block&swBlockMask] |= 1 << (counter & swBitMask)
 }

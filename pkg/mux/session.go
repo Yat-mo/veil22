@@ -3,12 +3,14 @@ package mux
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	randv2 "math/rand/v2"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,12 +33,15 @@ const (
 	bulkJitterMaxPlaintext = 16000
 )
 
-var frameBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, FrameHeaderLen+MaxFramePayload)
-		return &b
-	},
-}
+var (
+	frameBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, FrameHeaderLen+MaxFramePayload)
+			return &b
+		},
+	}
+	rekeyFrameBytes = [FrameHeaderLen]byte{CmdRekey}
+)
 
 type SessionOptions struct {
 	IsClient         bool
@@ -93,9 +98,10 @@ type Session struct {
 	pingWait map[uint64]chan struct{}
 	nextPing atomic.Uint64
 
-	dieOnce  sync.Once
-	die      chan struct{}
-	closeErr atomic.Pointer[error]
+	ctrlSem chan struct{}
+
+	dieOnce sync.Once
+	die     chan struct{}
 }
 
 func NewSession(rc *transport.RecordConn, opts SessionOptions) *Session {
@@ -105,6 +111,7 @@ func NewSession(rc *transport.RecordConn, opts SessionOptions) *Session {
 		opts:     opts,
 		streams:  make(map[uint32]*Stream),
 		pingWait: make(map[uint64]chan struct{}),
+		ctrlSem:  make(chan struct{}, 64),
 		die:      make(chan struct{}),
 	}
 	s.scheme.Store(opts.PaddingScheme)
@@ -133,16 +140,17 @@ func (s *Session) SetPoolSeq(seq uint64) { s.seq = seq }
 
 func (s *Session) PoolSeq() uint64 { return s.seq }
 
-func (s *Session) PaddingScheme() *padding.Scheme { return s.scheme.Load() }
-
-// PushPaddingScheme sends CmdConfig from server to client so future sessions
-// adopt an updated traffic-shaping profile without updating client binaries.
-func (s *Session) PushPaddingScheme(sc *padding.Scheme) error {
-	if sc == nil {
-		return nil
+// sendAsyncFrame sends a control reply off recvLoop to prevent bidirectional TCP deadlocks.
+func (s *Session) sendAsyncFrame(cmd byte, sid uint32, data []byte) {
+	frame := encodeFrame(cmd, sid, data)
+	select {
+	case s.ctrlSem <- struct{}{}:
+		go func() {
+			defer func() { <-s.ctrlSem }()
+			_ = s.writeRawFrames(frame, false)
+		}()
+	default:
 	}
-	s.scheme.Store(sc)
-	return s.writeRawFrames(encodeFrame(CmdConfig, 0, []byte(sc.Raw)), false)
 }
 
 // CloseGraceful sends CmdClose + TLS 1.3 close_notify-sized record before closing TCP.
@@ -157,12 +165,9 @@ func (s *Session) Close() error {
 	return s.closeInternal(false, nil)
 }
 
-func (s *Session) closeInternal(withAlert bool, cause error) error {
+func (s *Session) closeInternal(withAlert bool, _ error) error {
 	var err error
 	s.dieOnce.Do(func() {
-		if cause != nil {
-			s.closeErr.Store(&cause)
-		}
 		close(s.die)
 		if withAlert {
 			err = s.rc.CloseWithAlert()
@@ -241,6 +246,9 @@ func (s *Session) OpenStream(ctx context.Context, proto byte, target addr.Addr, 
 		return nil, err
 	}
 	maxEarly := MaxFramePayload - 1 - len(addrBytes)
+	if maxEarly > s.opts.InitialWindow {
+		maxEarly = s.opts.InitialWindow
+	}
 	if len(earlyData) > maxEarly {
 		earlyData = earlyData[:maxEarly]
 	}
@@ -254,8 +262,20 @@ func (s *Session) OpenStream(ctx context.Context, proto byte, target addr.Addr, 
 		s.streamMu.Unlock()
 		return nil, ErrMaxStreams
 	}
-	sid := s.nextStreamID.Add(1)
+	var sid uint32
+	for {
+		sid = s.nextStreamID.Add(1)
+		if sid == 0 {
+			continue // 0 is reserved for session control frames
+		}
+		if _, dup := s.streams[sid]; !dup {
+			break
+		}
+	}
 	st := newStream(s, sid, proto, target, s.opts.InitialWindow)
+	if proto == ProtoTCP && len(earlyData) > 0 {
+		st.sendWindow -= len(earlyData)
+	}
 	s.streams[sid] = st
 	s.activeCount.Store(int32(len(s.streams)))
 	s.streamMu.Unlock()
@@ -313,7 +333,7 @@ func (s *Session) maybeRekeyLocked() error {
 	if !s.rc.ShouldRekey(s.opts.RekeyMaxRecords, s.opts.RekeyMaxBytes) {
 		return nil
 	}
-	return s.rc.WriteRecordAndRekey(encodeFrame(CmdRekey, 0, nil))
+	return s.rc.WriteRecordAndRekey(rekeyFrameBytes[:])
 }
 
 // writeRawFrames writes one or more serialized Veil22 frames (always ending on a
@@ -327,13 +347,22 @@ func (s *Session) writeRawFrames(b []byte, allowPadding bool) error {
 		return ErrSessionClosed
 	}
 
+	if s.opts.Stats != nil {
+		s.opts.Stats.AddTx(len(b))
+	}
+
+	// Steady-state single-record fast path (single rc.writeMu lock for rekey check + seal + write).
+	if (!allowPadding || !s.sendPadding.Load()) && len(b) > 0 && len(b) <= transport.MaxRecordPlaintext {
+		if err := s.rc.WriteRecordMaybeRekey(b, rekeyFrameBytes[:], s.opts.RekeyMaxRecords, s.opts.RekeyMaxBytes); err != nil {
+			_ = s.closeInternal(false, err)
+			return err
+		}
+		return nil
+	}
+
 	if err := s.maybeRekeyLocked(); err != nil {
 		_ = s.closeInternal(false, err)
 		return err
-	}
-
-	if s.opts.Stats != nil {
-		s.opts.Stats.AddTx(len(b))
 	}
 
 	if allowPadding && s.sendPadding.Load() {
@@ -399,7 +428,7 @@ func (s *Session) writeRawFrames(b []byte, allowPadding bool) error {
 
 	for len(b) > 0 {
 		limit := transport.MaxRecordPlaintext
-		if s.opts.BulkRecordJitter && len(b) > bulkJitterMinPlaintext {
+		if s.opts.BulkRecordJitter && len(b) > transport.MaxRecordPlaintext {
 			limit = padding.RandRange(bulkJitterMinPlaintext, bulkJitterMaxPlaintext)
 		}
 		if len(b) < limit {
@@ -442,25 +471,27 @@ func (s *Session) writePaddedRecord(frameBytes []byte, padLen int) error {
 }
 
 func appendPadFrame(dst []byte, padLen int) []byte {
+	need := FrameHeaderLen + padLen
+	dst = slices.Grow(dst, need)
 	off := len(dst)
-	dst = append(dst, make([]byte, FrameHeaderLen+padLen)...)
+	dst = dst[:off+need]
+	clear(dst[off : off+need])
 	dst[off] = CmdPad
 	// streamID = 0
 	binary.BigEndian.PutUint16(dst[off+5:off+7], uint16(padLen))
-	// Zero padding compresses nothing since the outer record is AEAD-encrypted,
-	// avoiding unnecessary CSPRNG calls on hot paths; populate small random salt for defense in depth.
+	// Populate a small ChaCha8 CSPRNG salt inside AEAD-encrypted padding without OS syscalls.
 	if padLen > 0 {
-		n := padLen
-		if n > 16 {
-			n = 16
-		}
-		_, _ = rand.Read(dst[off+FrameHeaderLen : off+FrameHeaderLen+n])
+		var salt [16]byte
+		binary.LittleEndian.PutUint64(salt[:8], randv2.Uint64())
+		binary.LittleEndian.PutUint64(salt[8:], randv2.Uint64())
+		copy(dst[off+FrameHeaderLen:off+FrameHeaderLen+min(padLen, 16)], salt[:])
 	}
 	return dst
 }
 
 func (s *Session) recvLoop() {
 	readScratch := make([]byte, transport.MaxRecordPlaintext+64)
+	var accBuf []byte
 	var acc []byte
 	for {
 		recPlain, err := s.rc.ReadRecordInto(readScratch)
@@ -531,11 +562,19 @@ func (s *Session) recvLoop() {
 			}
 		}
 		if len(acc) == 0 {
-			if cap(acc) > 64*1024 {
+			if cap(accBuf) > 64*1024 {
+				accBuf = nil
 				acc = nil
 			} else {
-				acc = acc[:0]
+				acc = accBuf[:0]
 			}
+		} else if cap(accBuf) > 0 && len(acc) < cap(accBuf)/2 && &acc[0] != &accBuf[0] {
+			// Compact residual unread bytes to offset 0 so append doesn't repeatedly reallocate.
+			n := copy(accBuf[:len(acc)], acc)
+			acc = accBuf[:n]
+		}
+		if cap(acc) > cap(accBuf) {
+			accBuf = acc[:cap(acc)]
 		}
 	}
 }
@@ -546,7 +585,11 @@ func (s *Session) dispatchFrame(cmd byte, sid uint32, data []byte) (rekey bool, 
 		return false, nil
 
 	case CmdPing:
-		_ = s.writeRawFrames(encodeFrame(CmdPong, 0, data), false)
+		echo := data
+		if len(echo) > 64 {
+			echo = echo[:64]
+		}
+		s.sendAsyncFrame(CmdPong, 0, echo)
 		return false, nil
 
 	case CmdPong:
@@ -579,17 +622,17 @@ func (s *Session) dispatchFrame(cmd byte, sid uint32, data []byte) (rekey bool, 
 		return false, io.EOF
 
 	case CmdSYN:
-		if s.opts.IsClient || len(data) < 2 {
+		if s.opts.IsClient || sid == 0 || len(data) < 2 {
 			return false, ErrBadFrame
 		}
 		proto := data[0]
 		if proto != ProtoTCP && proto != ProtoUDP {
-			_ = s.writeRawFrames(encodeFrame(CmdSYNACK, sid, []byte("unsupported protocol")), false)
+			s.sendAsyncFrame(CmdSYNACK, sid, []byte("unsupported protocol"))
 			return false, nil
 		}
 		target, consumed, derr := addr.Decode(data[1:])
 		if derr != nil {
-			_ = s.writeRawFrames(encodeFrame(CmdSYNACK, sid, []byte("invalid address")), false)
+			s.sendAsyncFrame(CmdSYNACK, sid, []byte("invalid address"))
 			return false, nil
 		}
 		early := data[1+consumed:]
@@ -597,7 +640,7 @@ func (s *Session) dispatchFrame(cmd byte, sid uint32, data []byte) (rekey bool, 
 		s.streamMu.Lock()
 		if _, dup := s.streams[sid]; dup || len(s.streams) >= s.opts.MaxStreams {
 			s.streamMu.Unlock()
-			_ = s.writeRawFrames(encodeFrame(CmdSYNACK, sid, []byte("stream limit or duplicate id")), false)
+			s.sendAsyncFrame(CmdSYNACK, sid, []byte("stream limit or duplicate id"))
 			return false, nil
 		}
 		st := newStream(s, sid, proto, target, s.opts.InitialWindow)
@@ -623,7 +666,7 @@ func (s *Session) dispatchFrame(cmd byte, sid uint32, data []byte) (rekey bool, 
 		if st != nil {
 			var synErr error
 			if len(data) > 0 {
-				synErr = fmt.Errorf("remote open failed: %s", string(data))
+				synErr = &RemoteOpenError{Reason: string(data)}
 			}
 			select {
 			case st.synAckCh <- synErr:
@@ -662,12 +705,12 @@ func (s *Session) dispatchFrame(cmd byte, sid uint32, data []byte) (rekey bool, 
 
 	case CmdWindow:
 		if len(data) == 4 {
-			delta := int(binary.BigEndian.Uint32(data))
+			delta := binary.BigEndian.Uint32(data)
 			s.streamMu.RLock()
 			st := s.streams[sid]
 			s.streamMu.RUnlock()
 			if st != nil && delta > 0 {
-				st.addSendWindow(delta)
+				st.addSendWindowU32(delta)
 			}
 		}
 		return false, nil
@@ -699,11 +742,13 @@ type Stream struct {
 	readDeadline  time.Time
 	consumedBytes int
 	lowWater      int
+	maxRecvBuf    int
 
 	// UDP datagram queue (when proto == ProtoUDP)
 	udpCh chan []byte
 
-	// Credit-based send flow control (TCP)
+	// Credit-based send flow control (TCP); sendMu serializes CmdPSH/CmdFIN order on wire.
+	sendMu        sync.Mutex
 	wmu           sync.Mutex
 	sendWindow    int
 	localFIN      bool
@@ -713,12 +758,30 @@ type Stream struct {
 }
 
 func newStream(sess *Session, id uint32, proto byte, target addr.Addr, initWin int) *Stream {
+	if initWin <= 0 {
+		initWin = DefaultStreamWindow
+	}
 	lw := initWin / 8
 	if lw < 64*1024 {
 		lw = 64 * 1024
 	}
+	if half := max(1, initWin/2); lw > half {
+		lw = half
+	}
 	if lw > DefaultWindowLowWater {
 		lw = DefaultWindowLowWater
+	}
+	maxBuf := initWin * 2
+	if maxBuf < initWin || maxBuf < 256*1024 {
+		if initWin > math.MaxInt/2 {
+			maxBuf = math.MaxInt
+		} else {
+			maxBuf = max(initWin*2, 256*1024)
+		}
+	}
+	// Ensure small configured windows still enforce a strict 2x credit cap.
+	if initWin < 128*1024 {
+		maxBuf = initWin * 2
 	}
 	st := &Stream{
 		session:     sess,
@@ -730,6 +793,7 @@ func newStream(sess *Session, id uint32, proto byte, target addr.Addr, initWin i
 		writeNotify: make(chan struct{}, 1),
 		sendWindow:  initWin,
 		lowWater:    lw,
+		maxRecvBuf:  maxBuf,
 	}
 	if proto == ProtoUDP {
 		st.udpCh = make(chan []byte, DefaultUDPQueueSize)
@@ -737,7 +801,6 @@ func newStream(sess *Session, id uint32, proto byte, target addr.Addr, initWin i
 	return st
 }
 
-func (st *Stream) ID() uint32        { return st.id }
 func (st *Stream) Proto() byte       { return st.proto }
 func (st *Stream) Target() addr.Addr { return st.target }
 
@@ -778,6 +841,15 @@ func (st *Stream) pushData(data []byte) {
 	st.rmu.Lock()
 	if st.localClosed || st.remoteFIN {
 		st.rmu.Unlock()
+		return
+	}
+	if st.maxRecvBuf > 0 && st.rbuf.Len()+len(data) > st.maxRecvBuf {
+		st.rmu.Unlock()
+		st.forceClose(ErrStreamReset)
+		if st.session != nil {
+			st.session.removeStream(st.id)
+			st.session.sendAsyncFrame(CmdRST, st.id, nil)
+		}
 		return
 	}
 	st.rbuf.Write(data)
@@ -821,10 +893,25 @@ func (st *Stream) forceClose(err error) {
 }
 
 func (st *Stream) addSendWindow(delta int) {
+	if delta <= 0 {
+		return
+	}
 	st.wmu.Lock()
-	st.sendWindow += delta
+	if st.sendWindow > math.MaxInt-delta {
+		st.sendWindow = math.MaxInt
+	} else {
+		st.sendWindow += delta
+	}
 	st.wmu.Unlock()
 	signalChan(st.writeNotify)
+}
+
+func (st *Stream) addSendWindowU32(delta uint32) {
+	if uint64(delta) > uint64(math.MaxInt) {
+		st.addSendWindow(math.MaxInt)
+		return
+	}
+	st.addSendWindow(int(delta))
 }
 
 func (st *Stream) Read(p []byte) (int, error) {
@@ -839,6 +926,10 @@ func (st *Stream) Read(p []byte) (int, error) {
 		st.rmu.Lock()
 		if st.rbuf.Len() > 0 {
 			n, _ := st.rbuf.Read(p)
+			if st.rbuf.Len() == 0 && st.rbuf.Cap() > 2*1024*1024 {
+				// Release multi-MB peak backing array once stream drains.
+				st.rbuf = bytes.Buffer{}
+			}
 			st.consumedBytes += n
 			grant := 0
 			if st.consumedBytes >= st.lowWater && !st.remoteFIN && !st.localClosed {
@@ -904,6 +995,9 @@ func (st *Stream) Write(p []byte) (int, error) {
 		}
 		return len(p), nil
 	}
+
+	st.sendMu.Lock()
+	defer st.sendMu.Unlock()
 
 	written := 0
 	for len(p) > 0 {
@@ -996,19 +1090,37 @@ func (st *Stream) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-// WriteDatagram sends a single addressed UDP datagram (SOCKS5_ADDR || payload).
+// WriteDatagram sends a single addressed UDP datagram (SOCKS5_ADDR || payload) using pooled frame memory.
 func (st *Stream) WriteDatagram(dst addr.Addr, payload []byte) error {
-	ab, err := dst.Marshal()
+	st.wmu.Lock()
+	closed := st.localFIN
+	st.wmu.Unlock()
+	if closed {
+		return ErrStreamClosed
+	}
+	addrLen := dst.EncodedLen()
+	if addrLen+len(payload) > MaxFramePayload {
+		return fmt.Errorf("UDP datagram too large: %d", addrLen+len(payload))
+	}
+	bp := frameBufPool.Get().(*[]byte)
+	fb := (*bp)[:FrameHeaderLen]
+	fb, err := dst.AppendTo(fb)
 	if err != nil {
+		frameBufPool.Put(bp)
 		return err
 	}
-	if len(ab)+len(payload) > MaxFramePayload {
-		return fmt.Errorf("UDP datagram too large: %d", len(ab)+len(payload))
+	fb = append(fb, payload...)
+	pLen := len(fb) - FrameHeaderLen
+	if pLen > MaxFramePayload {
+		frameBufPool.Put(bp)
+		return fmt.Errorf("UDP datagram too large: %d", pLen)
 	}
-	raw := make([]byte, len(ab)+len(payload))
-	copy(raw, ab)
-	copy(raw[len(ab):], payload)
-	return st.WritePacketRaw(raw)
+	fb[0] = CmdPSH
+	binary.BigEndian.PutUint32(fb[1:5], st.id)
+	binary.BigEndian.PutUint16(fb[5:7], uint16(pLen))
+	err = st.session.writeRawFrames(fb, true)
+	frameBufPool.Put(bp)
+	return err
 }
 
 // ReadDatagram receives a single addressed UDP datagram (SOCKS5_ADDR || payload).
@@ -1038,27 +1150,14 @@ func (st *Stream) WritePacketRaw(raw []byte) error {
 }
 
 func (st *Stream) ReadPacketRaw() ([]byte, error) {
-	st.rmu.Lock()
-	dl := st.readDeadline
-	st.rmu.Unlock()
-
-	var timer *time.Timer
-	var tc <-chan time.Time
-	if !dl.IsZero() {
-		wait := time.Until(dl)
-		if wait <= 0 {
-			return nil, context.DeadlineExceeded
+	for {
+		select {
+		case pkt := <-st.udpCh:
+			return pkt, nil
+		default:
 		}
-		timer = time.NewTimer(wait)
-		tc = timer.C
-		defer timer.Stop()
-	}
-
-	select {
-	case pkt := <-st.udpCh:
-		return pkt, nil
-	case <-st.readNotify:
 		st.rmu.Lock()
+		dl := st.readDeadline
 		err := st.closedErr
 		rfin := st.remoteFIN
 		lcls := st.localClosed
@@ -1072,15 +1171,40 @@ func (st *Stream) ReadPacketRaw() ([]byte, error) {
 		if lcls {
 			return nil, ErrStreamClosed
 		}
-		return st.ReadPacketRaw()
-	case <-st.session.die:
-		return nil, ErrSessionClosed
-	case <-tc:
-		return nil, context.DeadlineExceeded
+
+		var timer *time.Timer
+		var tc <-chan time.Time
+		if !dl.IsZero() {
+			wait := time.Until(dl)
+			if wait <= 0 {
+				return nil, context.DeadlineExceeded
+			}
+			timer = time.NewTimer(wait)
+			tc = timer.C
+		}
+
+		select {
+		case pkt := <-st.udpCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return pkt, nil
+		case <-st.readNotify:
+		case <-st.session.die:
+			if timer != nil {
+				timer.Stop()
+			}
+			return nil, ErrSessionClosed
+		case <-tc:
+			return nil, context.DeadlineExceeded
+		}
+		if timer != nil {
+			timer.Stop()
+		}
 	}
 }
 
-// CloseWrite performs a graceful TCP half-close (sends CmdFIN).
+// CloseWrite performs a graceful TCP half-close (sends CmdFIN) serialized after any active Write.
 func (st *Stream) CloseWrite() error {
 	st.wmu.Lock()
 	if st.localFIN {
@@ -1089,9 +1213,11 @@ func (st *Stream) CloseWrite() error {
 	}
 	st.localFIN = true
 	st.wmu.Unlock()
-
 	signalChan(st.writeNotify)
+
+	st.sendMu.Lock()
 	err := st.session.writeRawFrames(encodeFrame(CmdFIN, st.id, nil), false)
+	st.sendMu.Unlock()
 
 	st.rmu.Lock()
 	remoteDone := st.remoteFIN || st.localClosed

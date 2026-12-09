@@ -140,13 +140,17 @@ download_binary() {
   tmp="$(mktemp -d)"
   local tmp_q
   printf -v tmp_q '%q' "$tmp"
-  trap "rm -rf -- ${tmp_q}; trap - RETURN" RETURN
+  trap "rm -rf -- ${tmp_q}; trap - RETURN EXIT" RETURN EXIT
 
   if [[ "$FROM_SOURCE" == "true" ]]; then
     require_cmd go
     require_cmd git
     info "Building veil22 from source (https://github.com/${REPO})..."
-    git clone --depth 1 "https://github.com/${REPO}.git" "$tmp/src"
+    if [[ "$VERSION" != "latest" ]]; then
+      git clone --depth 1 --branch "$VERSION" "https://github.com/${REPO}.git" "$tmp/src"
+    else
+      git clone --depth 1 "https://github.com/${REPO}.git" "$tmp/src"
+    fi
     (cd "$tmp/src" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$tmp/$asset" ./cmd/veil22)
   else
     require_cmd curl
@@ -160,23 +164,15 @@ download_binary() {
     curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp/$asset" "${base_url}/${asset}" \
       || die "Failed to download ${base_url}/${asset}"
 
-    if curl -fsSL --retry 2 --connect-timeout 10 -o "$tmp/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt"; then
-      if command -v sha256sum >/dev/null 2>&1; then
-        local expected actual
-        expected="$(awk -v f="$asset" '$2==f || $2=="*"f {print $1}' "$tmp/SHA256SUMS.txt" | head -n1)"
-        if [[ -n "$expected" ]]; then
-          actual="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
-          [[ "$actual" == "$expected" ]] || die "SHA-256 mismatch! expected=$expected actual=$actual"
-          ok "SHA-256 verified: ${actual:0:16}..."
-        else
-          warn "Asset ${asset} not listed in SHA256SUMS.txt; skipping checksum check."
-        fi
-      else
-        warn "sha256sum not found; skipping checksum check."
-      fi
-    else
-      warn "SHA256SUMS.txt unavailable; skipping checksum check."
-    fi
+    require_cmd sha256sum
+    curl -fsSL --retry 2 --connect-timeout 10 -o "$tmp/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt" \
+      || die "Failed to download SHA256SUMS.txt (refusing to install unverified binary)"
+    local expected actual
+    expected="$(awk -v f="$asset" '$2==f || $2=="*"f {print $1}' "$tmp/SHA256SUMS.txt" | head -n1)"
+    [[ -n "$expected" ]] || die "Asset ${asset} not listed in SHA256SUMS.txt"
+    actual="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
+    [[ "$actual" == "$expected" ]] || die "SHA-256 mismatch! expected=$expected actual=$actual"
+    ok "SHA-256 verified: ${actual:0:16}..."
   fi
 
   install -m 0755 "$tmp/$asset" "$BIN_PATH.new"
@@ -208,9 +204,9 @@ port_in_use() {
 json_get() {
   local json="$1" key="$2"
   if command -v python3 >/dev/null 2>&1; then
-    JSON_IN="$json" python3 -c "import json,os; print(json.loads(os.environ['JSON_IN'])['$key'])"
+    JSON_IN="$json" python3 -c 'import json,os,sys; print(json.loads(os.environ["JSON_IN"])[sys.argv[1]])' "$key"
   elif command -v jq >/dev/null 2>&1; then
-    printf '%s' "$json" | jq -r ".$key"
+    printf '%s' "$json" | jq -r --arg k "$key" '.[$k]'
   else
     printf '%s\n' "$json" | sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n1
   fi
@@ -317,7 +313,7 @@ do_upgrade() {
   local arch
   arch="$(detect_arch)"
   download_binary "$arch"
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled veil22 >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet veil22 2>/dev/null; then
     systemctl restart veil22
     sleep 1
     systemctl is-active --quiet veil22 || die "veil22 failed to restart; check: journalctl -u veil22 -n 30"
@@ -343,14 +339,7 @@ do_uninstall() {
   fi
 }
 
-do_install() {
-  require_root
-  require_cmd systemctl
-  local arch
-  arch="$(detect_arch)"
-
-  prompt_if_tty
-
+validate_install_args() {
   case "$MODE" in
     phantom-tls|direct-aead) ;;
     *) die "Invalid --mode '$MODE' (must be phantom-tls or direct-aead)" ;;
@@ -359,12 +348,33 @@ do_install() {
     aes-256-gcm|aes-128-gcm|chacha20-poly1305) ;;
     *) die "Invalid --cipher '$CIPHER'" ;;
   esac
+  case "$PADDING" in
+    default|balanced|strict|heavy|light|relay|off|none) ;;
+    *) die "Invalid --padding '$PADDING' (must be default, strict, light, or off)" ;;
+  esac
+  [[ "$POOL_CONNS" =~ ^[1-9][0-9]*$ ]] && (( 10#$POOL_CONNS >= 1 && 10#$POOL_CONNS <= 16 )) \
+    || die "Invalid --conns '$POOL_CONNS' (must be 1-16)"
+  [[ "$STREAM_WIN_KB" =~ ^[1-9][0-9]*$ ]] && (( 10#$STREAM_WIN_KB >= 64 && 10#$STREAM_WIN_KB <= 65536 )) \
+    || die "Invalid --win-kb '$STREAM_WIN_KB' (must be 64-65536)"
+  [[ "$SNI" != *['"'\''\\'$'\n\r']* ]] || die "Invalid characters in --sni"
 
   if [[ -z "$PORT" ]]; then
     if [[ "$MODE" == "phantom-tls" ]]; then PORT="443"; else PORT="10448"; fi
   fi
-  [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die "Invalid port: $PORT"
+  [[ "$PORT" =~ ^[1-9][0-9]*$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || die "Invalid port: $PORT"
   [[ -z "$DECOY" ]] && DECOY="${SNI}:443"
+  [[ "$DECOY" != *['"'\''\\'$'\n\r']* ]] || die "Invalid characters in --decoy"
+}
+
+do_install() {
+  [[ "$NON_INTERACTIVE" == "true" ]] && validate_install_args
+  require_root
+  require_cmd systemctl
+  local arch
+  arch="$(detect_arch)"
+
+  prompt_if_tty
+  validate_install_args
 
   download_binary "$arch"
   ensure_service_user
@@ -402,7 +412,11 @@ do_install() {
       [[ -n "$PUBLIC_HOST" ]] || PUBLIC_HOST="YOUR_SERVER_IP"
     fi
 
-    local kg_args=("-server" "${PUBLIC_HOST}:${PORT}" "-sni" "$SNI")
+    local url_host="$PUBLIC_HOST"
+    if [[ "$url_host" == *:* && "$url_host" != \[*\] ]]; then
+      url_host="[${url_host}]"
+    fi
+    local kg_args=("-server" "${url_host}:${PORT}" "-sni" "$SNI")
     [[ "$MULTI_USER" == "true" ]] && kg_args+=("-multi")
     local kg_json priv_key pub_key i_psk u_psk
     kg_json="$("$BIN_PATH" keygen "${kg_args[@]}")"
@@ -436,7 +450,9 @@ EOF
 )
     fi
 
-    cat > "$CONF_FILE" <<EOF
+    (
+      umask 077
+      cat > "$CONF_FILE" <<EOF
 {
   "listen": "0.0.0.0:${PORT}",
   "mode": "${MODE}",
@@ -453,6 +469,7 @@ ${decoy_block}
   "block_udp_443": ${BLOCK_UDP443}
 }
 EOF
+    )
     chown root:"$SERVICE_USER" "$CONF_FILE"
     chmod 0640 "$CONF_FILE"
 
@@ -464,12 +481,12 @@ EOF
     if [[ "$MULTI_USER" == "true" && "$i_psk" != "$u_psk" ]]; then
       query="${query}&ipsk=${i_psk}"
     fi
-    if (( POOL_CONNS > 1 )); then
+    if (( 10#$POOL_CONNS > 1 )); then
       query="${query}&conns=${POOL_CONNS}"
     fi
     local remark="Veil22-${MODE}"
-    local client_uri="veil22://${u_psk}@${PUBLIC_HOST}:${PORT}?${query}#${remark}"
-    printf '%s\n' "$client_uri" > "$URI_FILE"
+    local client_uri="veil22://${u_psk}@${url_host}:${PORT}?${query}#${remark}"
+    ( umask 077; printf '%s\n' "$client_uri" > "$URI_FILE" )
     chown root:root "$URI_FILE"
     chmod 0600 "$URI_FILE"
   fi
@@ -477,7 +494,7 @@ EOF
   write_systemd_unit "$PORT"
   maybe_open_firewall "$PORT"
 
-  systemctl enable --now veil22 >/dev/null
+  systemctl enable veil22 >/dev/null
   systemctl restart veil22
   sleep 1
   if ! systemctl is-active --quiet veil22; then
@@ -494,9 +511,8 @@ EOF
   echo -e "  Config     : ${CONF_FILE} (0640 root:${SERVICE_USER})"
   echo ""
   if [[ -f "$URI_FILE" ]]; then
-    echo -e "${BOLD}Client URI (paste into Veil22.app / Android APK):${NC}"
-    echo -e "${GREEN}$(cat "$URI_FILE")${NC}"
-    echo ""
+    printf '%bClient URI (paste into Veil22.app / Android APK):%b\n' "$BOLD" "$NC"
+    printf '%b%s%b\n\n' "$GREEN" "$(cat "$URI_FILE")" "$NC"
   fi
   echo "Management:"
   echo "  systemctl status veil22"

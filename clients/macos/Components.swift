@@ -1,7 +1,100 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Subtle Press Style & First-Entry Stagger (honors Reduce Motion)
+// MARK: - Shared Surface Modifier & Compact Chrome Views
+
+extension View {
+    func almaSurface(
+        fill: Color = AlmaTheme.card,
+        radius: CGFloat = 10,
+        stroke: Color? = AlmaTheme.border,
+        lineWidth: CGFloat = 1
+    ) -> some View {
+        background(fill)
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(
+                Group {
+                    if let stroke {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .stroke(stroke, lineWidth: lineWidth)
+                    }
+                }
+            )
+    }
+}
+
+struct EmblemBadge: View {
+    let size: CGFloat
+    var bordered: Bool = false
+
+    var body: some View {
+        if let ns = cachedEmblemImage {
+            Image(nsImage: ns)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(bordered ? AlmaTheme.border : .clear, lineWidth: 0.8))
+        }
+    }
+}
+
+struct ToastPill: View {
+    let text: String
+    var compact: Bool = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: compact ? 11 : 12, weight: .medium))
+            .foregroundColor(AlmaTheme.primaryFg)
+            .padding(.horizontal, compact ? 12 : 14)
+            .padding(.vertical, compact ? 5 : 7)
+            .background(AlmaTheme.fg.opacity(0.92))
+            .clipShape(Capsule())
+            .padding(.bottom, compact ? 10 : 16)
+            .allowsHitTesting(false)
+    }
+}
+
+struct ErrorBanner: View {
+    let message: String
+    var compact: Bool = false
+
+    var body: some View {
+        HStack(spacing: compact ? 6 : 8) {
+            if !compact {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundColor(AlmaTheme.danger)
+            }
+            Text(message)
+                .font(.system(size: compact ? 11 : 12))
+                .foregroundColor(AlmaTheme.danger)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, compact ? 10 : 12)
+        .padding(.vertical, compact ? 6 : 8)
+        .almaSurface(
+            fill: AlmaTheme.danger.opacity(0.10),
+            radius: compact ? 8 : 10,
+            stroke: compact ? nil : AlmaTheme.danger.opacity(0.26),
+            lineWidth: 0.8
+        )
+    }
+}
+
+struct PhaseDot: View {
+    let phase: ConnectionPhase
+    var size: CGFloat = 6.5
+
+    var body: some View {
+        Circle().fill(phase.dotColor).frame(width: size, height: size)
+    }
+}
+
+// MARK: - Subtle Press Style
 
 struct QuietPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -33,11 +126,11 @@ struct BentoCard<Content: View>: View {
                 .padding(padding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .background(isSelected ? AlmaTheme.primarySoft : AlmaTheme.card)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(isSelected ? AlmaTheme.primary : AlmaTheme.border, lineWidth: isSelected ? 1.25 : 1)
+        .almaSurface(
+            fill: isSelected ? AlmaTheme.primarySoft : AlmaTheme.card,
+            radius: 14,
+            stroke: isSelected ? AlmaTheme.primary : AlmaTheme.border,
+            lineWidth: isSelected ? 1.25 : 1
         )
     }
 }
@@ -58,8 +151,7 @@ struct BentoHeader<Trailing: View>: View {
     var body: some View {
         HStack(spacing: 6) {
             if !flagPrefix.isEmpty {
-                Text(flagPrefix)
-                    .font(.system(size: 13))
+                Text(flagPrefix).font(.system(size: 13))
             } else {
                 Image(systemName: icon)
                     .font(.system(size: 12, weight: .medium))
@@ -75,7 +167,7 @@ struct BentoHeader<Trailing: View>: View {
     }
 }
 
-// MARK: - Bettbox-Style Status Chip (in Alma palette)
+// MARK: - Bettbox-Style Status Chip
 
 struct StatusChip: View {
     let label: String
@@ -98,11 +190,11 @@ struct StatusChip: View {
             }
             .padding(.horizontal, 7.5)
             .padding(.vertical, 3)
-            .background(active ? AlmaTheme.primarySoft : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(active ? AlmaTheme.primaryRing : AlmaTheme.border, lineWidth: 0.9)
+            .almaSurface(
+                fill: active ? AlmaTheme.primarySoft : .clear,
+                radius: 7,
+                stroke: active ? AlmaTheme.primaryRing : AlmaTheme.border,
+                lineWidth: 0.9
             )
         }
         .buttonStyle(QuietPressStyle())
@@ -111,7 +203,7 @@ struct StatusChip: View {
     }
 }
 
-// MARK: - Bettbox OutboundModeV2 3-Way Sliding Pill Selector (Rule | Global | Direct)
+// MARK: - 3-Way Sliding Pill Selector (Rule | Global | Direct)
 
 struct OutboundModeBar: View {
     let currentMode: String
@@ -162,7 +254,7 @@ struct OutboundModeBar: View {
     }
 }
 
-// MARK: - Calm Tactile Power Toggle (Alma signature)
+// MARK: - Calm Tactile Power Toggle
 
 struct CalmPowerButton: View {
     let phase: ConnectionPhase
@@ -219,30 +311,29 @@ struct CalmPowerButton: View {
     }
 }
 
-// MARK: - Live Area Sparkline (Bettbox NetworkSpeed style in Alma primary)
+// MARK: - Live Area Sparkline
 
 struct SpeedSparklineView: View {
     let values: [Double]
     var color: Color = AlmaTheme.primary
     var fillOpacity: Double = 0.16
+    var minPeak: Double = 1024
 
     var body: some View {
         GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            let pts = normalizedPoints(width: w, height: h)
+            let pts = normalizedPoints(width: geo.size.width, height: geo.size.height)
             ZStack {
                 if pts.count >= 2 {
-                    smoothAreaPath(pts, height: h)
+                    let line = smoothLinePath(pts)
+                    areaPath(from: line, first: pts[0], last: pts[pts.count - 1], height: geo.size.height)
                         .fill(
                             LinearGradient(
-                                colors: [color.opacity(fillOpacity), color.opacity(0.0)],
+                                colors: [color.opacity(fillOpacity), color.opacity(0)],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                         )
-                    smoothLinePath(pts)
-                        .stroke(color, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
+                    line.stroke(color, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
                 }
             }
         }
@@ -251,15 +342,15 @@ struct SpeedSparklineView: View {
     private func normalizedPoints(width: CGFloat, height: CGFloat) -> [CGPoint] {
         let count = values.count
         guard count >= 2, width > 1, height > 1 else { return [] }
-        let peak = max(values.max() ?? 0, 1024)
+        let maxVal = values.lazy.filter(\.isFinite).max() ?? 0
+        let peak = max(maxVal, max(minPeak, 1e-6))
         let padTop: CGFloat = 4
-        let padBot: CGFloat = 2
-        let usableH = max(1, height - padTop - padBot)
+        let usableH = max(1, height - padTop - 2)
         let step = width / CGFloat(count - 1)
         return values.enumerated().map { idx, val in
-            let ratio = CGFloat(min(1, max(0, val / peak)))
-            let y = padTop + usableH * (1 - ratio)
-            return CGPoint(x: CGFloat(idx) * step, y: y)
+            let safe = val.isFinite ? val : 0
+            let ratio = CGFloat(min(1, max(0, safe / peak)))
+            return CGPoint(x: CGFloat(idx) * step, y: padTop + usableH * (1 - ratio))
         }
     }
 
@@ -267,27 +358,23 @@ struct SpeedSparklineView: View {
         var p = Path()
         p.move(to: pts[0])
         for i in 1..<pts.count {
-            let prev = pts[i - 1]
-            let cur = pts[i]
-            let mid = CGPoint(x: (prev.x + cur.x) * 0.5, y: (prev.y + cur.y) * 0.5)
-            p.addQuadCurve(to: mid, control: prev)
+            let prev = pts[i - 1], cur = pts[i]
+            p.addQuadCurve(to: CGPoint(x: (prev.x + cur.x) * 0.5, y: (prev.y + cur.y) * 0.5), control: prev)
         }
-        if let last = pts.last { p.addLine(to: last) }
+        p.addLine(to: pts[pts.count - 1])
         return p
     }
 
-    private func smoothAreaPath(_ pts: [CGPoint], height: CGFloat) -> Path {
-        var p = smoothLinePath(pts)
-        if let last = pts.last, let first = pts.first {
-            p.addLine(to: CGPoint(x: last.x, y: height))
-            p.addLine(to: CGPoint(x: first.x, y: height))
-            p.closeSubpath()
-        }
+    private func areaPath(from line: Path, first: CGPoint, last: CGPoint, height: CGFloat) -> Path {
+        var p = line
+        p.addLine(to: CGPoint(x: last.x, y: height))
+        p.addLine(to: CGPoint(x: first.x, y: height))
+        p.closeSubpath()
         return p
     }
 }
 
-// MARK: - Traffic Donut Ring (Bettbox TrafficUsage style)
+// MARK: - Traffic Donut Ring
 
 struct DonutChartView: View {
     let upload: Double
@@ -295,35 +382,36 @@ struct DonutChartView: View {
     var lineWidth: CGFloat = 9
 
     var body: some View {
-        let total = upload + download
-        let upFrac = total > 0 ? min(0.98, max(0.02, upload / total)) : 0
-        let downFrac = total > 0 ? max(0, 1 - upFrac) : 0
-        let gap: Double = (upload > 0 && download > 0) ? 0.025 : 0
+        let up = max(0, upload.isFinite ? upload : 0)
+        let down = max(0, download.isFinite ? download : 0)
+        let total = up + down
+        let both = up > 0 && down > 0
+        let gap: Double = both ? 0.02 : 0
+        let upFrac = both ? min(0.92, max(0.08, up / total)) : (up > 0 ? 1 : 0)
 
         ZStack {
-            Circle()
-                .stroke(AlmaTheme.muted, lineWidth: lineWidth)
+            Circle().stroke(AlmaTheme.muted, lineWidth: lineWidth)
             if total > 0 {
-                if download > 0 {
+                if down > 0 {
                     Circle()
-                        .trim(from: CGFloat(upFrac + gap), to: CGFloat(max(upFrac + gap, upFrac + downFrac - gap)))
+                        .trim(from: CGFloat(both ? upFrac + gap * 0.5 : 0), to: CGFloat(both ? 1 - gap * 0.5 : 1))
                         .stroke(AlmaTheme.chartAlt, style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt))
                         .rotationEffect(.degrees(-90))
                 }
-                if upload > 0 {
+                if up > 0 {
                     Circle()
-                        .trim(from: 0, to: CGFloat(max(0.015, upFrac - gap)))
+                        .trim(from: CGFloat(both ? gap * 0.5 : 0), to: CGFloat(both ? upFrac - gap * 0.5 : 1))
                         .stroke(AlmaTheme.primary, style: StrokeStyle(lineWidth: lineWidth, lineCap: .butt))
                         .rotationEffect(.degrees(-90))
                 }
             }
         }
         .padding(lineWidth / 2)
-        .animation(.easeOut(duration: 0.35), value: upload + download)
+        .animation(.easeOut(duration: 0.35), value: total)
     }
 }
 
-// MARK: - Active Connections Capsule Histogram (Bettbox DashboardCapsules style)
+// MARK: - Active Connections Capsule Histogram
 
 struct CapsuleHistogramView: View {
     let values: [Double]
@@ -334,9 +422,8 @@ struct CapsuleHistogramView: View {
             HStack(alignment: .bottom, spacing: 3.5) {
                 ForEach(Array(values.enumerated()), id: \.offset) { idx, v in
                     let frac = CGFloat(min(1, max(0.14, v / peak)))
-                    let isLast = idx == values.count - 1
                     Capsule()
-                        .fill(v > 0 ? AlmaTheme.primary.opacity(isLast ? 0.85 : 0.42) : AlmaTheme.muted)
+                        .fill(v > 0 ? AlmaTheme.primary.opacity(idx == values.count - 1 ? 0.85 : 0.42) : AlmaTheme.muted)
                         .frame(maxWidth: .infinity)
                         .frame(height: max(4, geo.size.height * frac))
                 }
@@ -353,19 +440,11 @@ struct RouteActionBadge: View {
     var rule: String = ""
 
     private var color: Color {
-        switch action {
-        case "direct": return AlmaTheme.statusOk
-        case "reject": return AlmaTheme.danger
-        default:       return AlmaTheme.primary
-        }
+        action == "direct" ? AlmaTheme.statusOk : (action == "reject" ? AlmaTheme.danger : AlmaTheme.primary)
     }
 
     private var label: String {
-        switch action {
-        case "direct": return "直連"
-        case "reject": return "攔截"
-        default:       return "代理"
-        }
+        action == "direct" ? "直連" : (action == "reject" ? "攔截" : "代理")
     }
 
     var body: some View {
@@ -381,23 +460,20 @@ struct RouteActionBadge: View {
         }
         .padding(.horizontal, 6.5)
         .padding(.vertical, 2.5)
-        .background(color.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 5.5, style: .continuous))
+        .almaSurface(fill: color.opacity(0.12), radius: 5.5, stroke: nil)
     }
 }
 
-// MARK: - Menu Bar Icon (broken circle + tilted 4-point star motif in Alma palette)
+// MARK: - Menu Bar Icon
 
 func makeMenuBarIcon(phase: ConnectionPhase) -> NSImage {
     let sz = NSSize(width: 18, height: 18)
     let img = NSImage(size: sz, flipped: true) { rect in
         guard let cg = NSGraphicsContext.current?.cgContext else { return false }
-        let cx = rect.midX
-        let cy = rect.midY
-
+        let cx = rect.midX, cy = rect.midY
         let color: NSColor
         switch phase {
-        case .stopped:  color = NSColor.black
+        case .stopped:  color = .black
         case .running:  color = NSColor(srgbRed: 61/255, green: 158/255, blue: 160/255, alpha: 1)
         case .starting: color = NSColor(srgbRed: 212/255, green: 168/255, blue: 67/255, alpha: 1)
         case .failed:   color = NSColor(srgbRed: 196/255, green: 92/255, blue: 92/255, alpha: 1)
@@ -413,17 +489,11 @@ func makeMenuBarIcon(phase: ConnectionPhase) -> NSImage {
         cg.saveGState()
         cg.translateBy(x: cx, y: cy)
         cg.rotate(by: 14 * .pi / 180)
-        let r: CGFloat = 5.1
-        let ir: CGFloat = r * 0.27
+        let r: CGFloat = 5.1, ir = r * 0.27
         let star = CGMutablePath()
-        star.move(to: CGPoint(x: 0, y: -r))
-        star.addLine(to: CGPoint(x: ir, y: -ir))
-        star.addLine(to: CGPoint(x: r, y: 0))
-        star.addLine(to: CGPoint(x: ir, y: ir))
-        star.addLine(to: CGPoint(x: 0, y: r))
-        star.addLine(to: CGPoint(x: -ir, y: ir))
-        star.addLine(to: CGPoint(x: -r, y: 0))
-        star.addLine(to: CGPoint(x: -ir, y: -ir))
+        let pts: [(CGFloat, CGFloat)] = [(0,-r),(ir,-ir),(r,0),(ir,ir),(0,r),(-ir,ir),(-r,0),(-ir,-ir)]
+        star.move(to: CGPoint(x: pts[0].0, y: pts[0].1))
+        for pt in pts.dropFirst() { star.addLine(to: CGPoint(x: pt.0, y: pt.1)) }
         star.closeSubpath()
         cg.setFillColor(color.cgColor)
         cg.addPath(star)

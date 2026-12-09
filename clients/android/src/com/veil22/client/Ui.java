@@ -9,12 +9,10 @@ import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.os.Build;
 import android.text.InputType;
-import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -39,8 +37,6 @@ final class Ui {
     int dp(float v) {
         return Math.round(v * density);
     }
-
-    static final ViewGroup.LayoutParams WRAP = new ViewGroup.LayoutParams(-2, -2);
 
     // ================================================================== shapes & state layers
 
@@ -110,12 +106,6 @@ final class Ui {
         return tv;
     }
 
-    TextView ellipsize(TextView tv, TextUtils.TruncateAt where) {
-        tv.setSingleLine(true);
-        tv.setEllipsize(where);
-        return tv;
-    }
-
     ImageView icon(int resId, float sizeDp, int color) {
         ImageView iv = new ImageView(ctx);
         iv.setImageResource(resId);
@@ -156,10 +146,6 @@ final class Ui {
         return v;
     }
 
-    LinearLayout.LayoutParams lp(int w, int h) {
-        return new LinearLayout.LayoutParams(w, h);
-    }
-
     LinearLayout.LayoutParams lpMatchWrap() {
         return new LinearLayout.LayoutParams(-1, -2);
     }
@@ -168,23 +154,9 @@ final class Ui {
         return new LinearLayout.LayoutParams(0, -2, w);
     }
 
-    LinearLayout.LayoutParams margins(LinearLayout.LayoutParams p, float l, float tp, float r, float b) {
-        p.setMargins(dp(l), dp(tp), dp(r), dp(b));
-        return p;
-    }
-
-    View divider(float insetStartDp) {
-        View v = new View(ctx);
-        v.setBackgroundColor(t.outlineVariant);
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
-        p.leftMargin = dp(insetStartDp);
-        v.setLayoutParams(p);
-        return v;
-    }
-
     // ================================================================== cards
 
-    /** Filled card (surfaceContainerHighest per M3 spec; we use surfaceContainer for softer pages). */
+    /** Filled card (surfaceContainer for softer pages). */
     LinearLayout card(int fill, float radiusDp, float padDp) {
         LinearLayout c = col();
         c.setBackground(shape(fill, radiusDp));
@@ -193,41 +165,21 @@ final class Ui {
         return c;
     }
 
-    LinearLayout outlinedCard(float radiusDp, float padDp) {
-        LinearLayout c = col();
-        c.setBackground(shape(t.surface, radiusDp, t.outlineVariant, 1));
-        int p = dp(padDp);
-        c.setPadding(p, p, p, p);
-        return c;
-    }
-
-    void clickable(View v, int fill, int content, float radiusDp, View.OnClickListener l) {
-        v.setBackground(ripple(fill, content, radiusDp));
-        v.setClickable(true);
-        v.setFocusable(true);
-        v.setOnClickListener(l);
-    }
-
     // ================================================================== buttons
 
-    static final int BTN_FILLED = 0, BTN_TONAL = 1, BTN_OUTLINED = 2, BTN_TEXT = 3, BTN_ELEVATED = 4;
+    static final int BTN_FILLED = 0, BTN_TEXT = 1;
 
     LinearLayout button(String label, int iconRes, int kind, View.OnClickListener l) {
-        int fill, fg;
-        switch (kind) {
-            case BTN_FILLED: fill = t.primary; fg = t.onPrimary; break;
-            case BTN_TONAL: fill = t.secondaryContainer; fg = t.onSecondaryContainer; break;
-            case BTN_ELEVATED: fill = t.surfaceContainerLow; fg = t.primary; break;
-            default: fill = Color.TRANSPARENT; fg = t.primary; break;
-        }
+        boolean filled = kind == BTN_FILLED;
+        int fill = filled ? t.primary : Color.TRANSPARENT;
+        int fg = filled ? t.onPrimary : t.primary;
         LinearLayout b = row();
         b.setGravity(Gravity.CENTER);
         b.setMinimumHeight(dp(40));
-        int padStart = iconRes != 0 ? (kind == BTN_TEXT ? 12 : 16) : (kind == BTN_TEXT ? 12 : 24);
-        int padEnd = kind == BTN_TEXT ? (iconRes != 0 ? 16 : 12) : 24;
+        int padStart = iconRes != 0 ? (filled ? 16 : 12) : (filled ? 24 : 12);
+        int padEnd = filled ? 24 : (iconRes != 0 ? 16 : 12);
         b.setPadding(dp(padStart), 0, dp(padEnd), 0);
-        Drawable bg = kind == BTN_OUTLINED ? shape(Color.TRANSPARENT, 20, t.outlineVariant, 1) : shape(fill, 20);
-        b.setBackground(ripple(bg, fg, 20));
+        b.setBackground(ripple(shape(fill, 20), fg, 20));
         if (iconRes != 0) {
             ImageView iv = icon(iconRes, 18, fg);
             b.addView(iv);
@@ -246,12 +198,12 @@ final class Ui {
         return b;
     }
 
-    /** 48dp touch target, 40dp visual container. kind: 0 standard, 1 filled tonal, 2 filled. */
+    /** 48dp touch target, 40dp visual container. kind: 0 standard, 1 filled tonal. */
     FrameLayout iconButton(int iconRes, int kind, String desc, View.OnClickListener l) {
         FrameLayout f = new FrameLayout(ctx);
         f.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
-        int fill = kind == 1 ? t.secondaryContainer : kind == 2 ? t.primary : Color.TRANSPARENT;
-        int fg = kind == 1 ? t.onSecondaryContainer : kind == 2 ? t.onPrimary : t.onSurfaceVariant;
+        int fill = kind == 1 ? t.secondaryContainer : Color.TRANSPARENT;
+        int fg = kind == 1 ? t.onSecondaryContainer : t.onSurfaceVariant;
         View bg = new View(ctx);
         bg.setBackground(ripple(fill, fg, 20));
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER);
@@ -343,7 +295,12 @@ final class Ui {
     void stylePill(TextView p, String label, int fg, int bg) {
         p.setText(label);
         p.setTextColor(fg);
-        p.setBackground(shape(bg, 99));
+        Drawable d = p.getBackground();
+        if (d instanceof GradientDrawable) {
+            ((GradientDrawable) d).setColor(bg);
+        } else {
+            p.setBackground(shape(bg, 99));
+        }
     }
 
     // ================================================================== segmented button
@@ -457,59 +414,6 @@ final class Ui {
         Object tag = listItem.getTag();
         if (tag instanceof TextView[]) return ((TextView[]) tag)[1];
         return null;
-    }
-
-    static TextView headlineOf(View listItem) {
-        Object tag = listItem.getTag();
-        if (tag instanceof TextView[]) return ((TextView[]) tag)[0];
-        return null;
-    }
-
-    /** Trailing value text in primary colour (used for settings rows with a current value). */
-    TextView trailingValue(String s) {
-        TextView tv = text(s, M3Theme.LABEL_L, t.primary);
-        tv.setSingleLine(true);
-        tv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        tv.setMaxWidth(dp(150));
-        return tv;
-    }
-
-    /**
-     * Android 16 "expressive" settings group: items inside one rounded container, separated by 2dp gaps
-     * with the outer corners 24dp and inner corners 4dp (Pixel Settings look).
-     */
-    LinearLayout group() {
-        return col();
-    }
-
-    void addToGroup(LinearLayout group, View item) {
-        if (group.getChildCount() > 0) {
-            View gap = new View(ctx);
-            group.addView(gap, new LinearLayout.LayoutParams(-1, dp(2)));
-        }
-        group.addView(item, lpMatchWrap());
-        restyleGroup(group);
-    }
-
-    void restyleGroup(LinearLayout group) {
-        java.util.List<View> items = new java.util.ArrayList<>();
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View v = group.getChildAt(i);
-            if (v.getHeight() == dp(2) || (v.getLayoutParams() != null && v.getLayoutParams().height == dp(2))) continue;
-            items.add(v);
-        }
-        for (int i = 0; i < items.size(); i++) {
-            float top = i == 0 ? 20 : 4, bot = i == items.size() - 1 ? 20 : 4;
-            View v = items.get(i);
-            GradientDrawable g = shape(t.surfaceContainerLowest == t.surface ? t.surfaceContainerLow : t.surfaceContainer,
-                    top, top, bot, bot);
-            if (t.dark) g.setColor(t.surfaceContainer);
-            else g.setColor(t.surfaceContainerLowest);
-            GradientDrawable mask = shape(Color.WHITE, top, top, bot, bot);
-            boolean click = v.isClickable();
-            v.setBackground(click ? new RippleDrawable(ColorStateList.valueOf(M3Theme.alpha(t.onSurface, 0.10f)), g, mask) : g);
-            v.setClipToOutline(true);
-        }
     }
 
     /** Section header above a group (titleSmall, primary). */

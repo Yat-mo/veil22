@@ -64,8 +64,8 @@ cp "$STAGE/dex/classes.dex" "$STAGE/apk_root/classes.dex"
 (
   cd "$STAGE/apk_root"
   zip -q -r -9 "$STAGE/unsigned.apk" classes.dex
-  # Pack native executable stored/compressed cleanly with extractNativeLibs=true
-  zip -q -r -6 "$STAGE/unsigned.apk" lib/arm64-v8a/libveil22.so
+  # Pack native executable compressed with extractNativeLibs=true
+  zip -q -r -9 "$STAGE/unsigned.apk" lib/arm64-v8a/libveil22.so
 )
 "$BUILD_TOOLS/zipalign" -f -p 4 "$STAGE/unsigned.apk" "$STAGE/aligned.apk"
 

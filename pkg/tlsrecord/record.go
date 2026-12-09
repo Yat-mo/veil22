@@ -32,8 +32,6 @@ const (
 
 	GroupX25519         uint16 = 0x001d
 	GroupX25519MLKEM768 uint16 = 0x11ec
-	GroupX25519Kyber768 uint16 = 0x6399
-	GroupSecp256r1      uint16 = 0x0017
 
 	VersionTLS13 uint16 = 0x0304
 
@@ -73,22 +71,11 @@ type Record struct {
 
 func (r Record) Type() byte { return r.Header[0] }
 
-func (r Record) Version() uint16 { return binary.BigEndian.Uint16(r.Header[1:3]) }
-
 func (r Record) Raw() []byte {
 	out := make([]byte, HeaderLen+len(r.Payload))
 	copy(out[:HeaderLen], r.Header[:])
 	copy(out[HeaderLen:], r.Payload)
 	return out
-}
-
-func NewAppDataRecord(ciphertext []byte) Record {
-	var hdr [HeaderLen]byte
-	hdr[0] = TypeApplicationData
-	hdr[1] = 0x03
-	hdr[2] = 0x03
-	binary.BigEndian.PutUint16(hdr[3:5], uint16(len(ciphertext)))
-	return Record{Header: hdr, Payload: ciphertext}
 }
 
 func IsValidRecordHeader(hdr [HeaderLen]byte) bool {
@@ -161,7 +148,6 @@ type ClientHelloInfo struct {
 	SNI             string
 	SupportsTLS13   bool
 	KeyShares       []KeyShare
-	Raw             []byte
 }
 
 // ExtractAuthX25519 returns the deterministic 32-byte X25519 client public key
@@ -192,7 +178,7 @@ func ParseClientHello(hs []byte) (*ClientHelloInfo, error) {
 	if 4+msgLen != len(hs) {
 		return nil, ErrMalformedHello
 	}
-	info := &ClientHelloInfo{Raw: hs}
+	info := &ClientHelloInfo{}
 	pos := 4
 	// legacy_version (2B)
 	pos += 2
@@ -317,12 +303,10 @@ type ServerHelloInfo struct {
 	Random               [32]byte
 	IsHRR                bool
 	HasDowngradeSentinel bool
-	SessionID            []byte
 	CipherSuite          uint16
 	SupportsTLS13        bool
 	ServerShare          KeyShare
 	HasServerShare       bool
-	Raw                  []byte
 }
 
 func IsSpecialServerRandom(r [32]byte) bool {
@@ -341,7 +325,7 @@ func ParseServerHello(hs []byte) (*ServerHelloInfo, error) {
 	if 4+msgLen != len(hs) {
 		return nil, ErrMalformedHello
 	}
-	info := &ServerHelloInfo{Raw: hs, RandomOffset: 6}
+	info := &ServerHelloInfo{RandomOffset: 6}
 	pos := 6
 	copy(info.Random[:], hs[pos:pos+32])
 	info.IsHRR = info.Random == HelloRetryRequestRandom
@@ -356,7 +340,6 @@ func ParseServerHello(hs []byte) (*ServerHelloInfo, error) {
 	if sidLen > 32 || pos+sidLen+3 > len(hs) {
 		return nil, ErrMalformedHello
 	}
-	info.SessionID = hs[pos : pos+sidLen]
 	pos += sidLen
 
 	info.CipherSuite = binary.BigEndian.Uint16(hs[pos : pos+2])

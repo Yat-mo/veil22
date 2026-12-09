@@ -3,6 +3,7 @@ package mux
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 )
 
 const (
@@ -36,15 +37,21 @@ var (
 	ErrSYNTimeout    = errors.New("timed out waiting for SYNACK")
 )
 
-type Frame struct {
-	Cmd      byte
-	StreamID uint32
-	Data     []byte
+// RemoteOpenError represents an application-level CmdSYNACK dial failure
+// returned by the remote server over a healthy multiplexed session.
+type RemoteOpenError struct {
+	Reason string
+}
+
+func (e *RemoteOpenError) Error() string {
+	return "remote open failed: " + e.Reason
 }
 
 func appendFrame(dst []byte, cmd byte, sid uint32, data []byte) []byte {
+	need := FrameHeaderLen + len(data)
+	dst = slices.Grow(dst, need)
 	off := len(dst)
-	dst = append(dst, make([]byte, FrameHeaderLen+len(data))...)
+	dst = dst[:off+need]
 	dst[off] = cmd
 	binary.BigEndian.PutUint32(dst[off+1:off+5], sid)
 	binary.BigEndian.PutUint16(dst[off+5:off+7], uint16(len(data)))

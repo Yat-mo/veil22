@@ -3,7 +3,6 @@ package com.veil22.client;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -27,6 +26,9 @@ final class M3Widgets {
     /** M3 "emphasized" easing. */
     static final PathInterpolator EMPHASIZED = new PathInterpolator(0.2f, 0f, 0f, 1f);
     static final PathInterpolator EMPHASIZED_DECEL = new PathInterpolator(0.05f, 0.7f, 0.1f, 1f);
+    private static final LinearInterpolator LINEAR = new LinearInterpolator();
+    private static final DecelerateInterpolator DECEL = new DecelerateInterpolator();
+    private static final OvershootInterpolator OVERSHOOT = new OvershootInterpolator(2.2f);
 
     /**
      * Big connect button. Idle = circle; connected = slowly rotating 9-lobe "cookie" (M3 Expressive
@@ -126,7 +128,7 @@ final class M3Widgets {
             loop = ValueAnimator.ofFloat(0f, 1f);
             loop.setDuration(1000);
             loop.setRepeatCount(ValueAnimator.INFINITE);
-            loop.setInterpolator(new LinearInterpolator());
+            loop.setInterpolator(LINEAR);
             final long[] last = {System.nanoTime()};
             loop.addUpdateListener(a -> {
                 long now = System.nanoTime();
@@ -143,6 +145,7 @@ final class M3Widgets {
         @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); syncLoop(); }
         @Override protected void onDetachedFromWindow() {
             if (loop != null) { loop.cancel(); loop = null; }
+            if (morphAnim != null) { morphAnim.cancel(); morphAnim = null; }
             super.onDetachedFromWindow();
         }
         @Override protected void onVisibilityChanged(View v, int vis) { super.onVisibilityChanged(v, vis); syncLoop(); }
@@ -151,7 +154,7 @@ final class M3Widgets {
             shape.reset();
             final int lobes = 9;
             final float amp = 0.055f * morph;
-            final int steps = 180;
+            final int steps = 96;
             double rot = Math.toRadians(rotation);
             for (int i = 0; i <= steps; i++) {
                 double a = (Math.PI * 2 * i) / steps;
@@ -179,8 +182,12 @@ final class M3Widgets {
             }
 
             disc.setColor(currentFill());
-            buildShape(cx, cy, r);
-            c.drawPath(shape, disc);
+            if (morph <= 0.001f) {
+                c.drawCircle(cx, cy, r, disc);
+            } else {
+                buildShape(cx, cy, r);
+                c.drawPath(shape, disc);
+            }
 
             if (state == ORB_STARTING) {
                 float ar = r + 7f * d;
@@ -201,10 +208,10 @@ final class M3Widgets {
             int act = e.getActionMasked();
             if (act == MotionEvent.ACTION_DOWN) {
                 animate().cancel();
-                animate().scaleX(0.92f).scaleY(0.92f).setDuration(90).setInterpolator(new DecelerateInterpolator()).start();
+                animate().scaleX(0.92f).scaleY(0.92f).setDuration(90).setInterpolator(DECEL).start();
             } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
                 animate().cancel();
-                animate().scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(new OvershootInterpolator(2.2f)).start();
+                animate().scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(OVERSHOOT).start();
                 if (act == MotionEvent.ACTION_UP) performHapticFeedback(HapticFeedbackConstants.CONFIRM);
             }
             return super.onTouchEvent(e);
@@ -220,6 +227,7 @@ final class M3Widgets {
         private final Paint txLine = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint grid = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
+        private final Path fillPath = new Path();
         private final float[] rx, tx;
         private final int rxColor;
         private final double minPeak;
@@ -291,11 +299,11 @@ final class M3Widgets {
             peak *= 1.15;
             float top = rxLine.getStrokeWidth() + 2f;
             trace(rx, peak, w, h, top);
-            Path fill = new Path(path);
-            fill.lineTo(w, h);
-            fill.lineTo(0, h);
-            fill.close();
-            c.drawPath(fill, rxFill);
+            fillPath.set(path);
+            fillPath.lineTo(w, h);
+            fillPath.lineTo(0, h);
+            fillPath.close();
+            c.drawPath(fillPath, rxFill);
             c.drawPath(path, rxLine);
             trace(tx, peak, w, h, top);
             c.drawPath(path, txLine);
@@ -346,9 +354,5 @@ final class M3Widgets {
                 c.drawRoundRect(rf, r, r, b);
             }
         }
-    }
-
-    static int argb(int a, int c) {
-        return Color.argb(a, Color.red(c), Color.green(c), Color.blue(c));
     }
 }

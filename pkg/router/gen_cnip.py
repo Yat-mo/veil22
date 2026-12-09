@@ -9,7 +9,6 @@ Re-run anytime to refresh China GeoIP ranges:
 import gzip
 import ipaddress
 import os
-import struct
 import urllib.request
 
 URLS = [

@@ -50,22 +50,6 @@ func (c *Counter) ConnClose() {
 	}
 }
 
-func (c *Counter) Reset() {
-	if c == nil {
-		return
-	}
-	c.txBytes.Store(0)
-	c.rxBytes.Store(0)
-	c.total.Store(0)
-	c.mu.Lock()
-	c.lastTime = time.Now()
-	c.lastTx = 0
-	c.lastRx = 0
-	c.txRate = 0
-	c.rxRate = 0
-	c.mu.Unlock()
-}
-
 type Snapshot struct {
 	TxBytes     uint64  `json:"tx_bytes"`
 	RxBytes     uint64  `json:"rx_bytes"`
@@ -86,8 +70,16 @@ func (c *Counter) Snapshot() Snapshot {
 	c.mu.Lock()
 	dt := now.Sub(c.lastTime).Seconds()
 	if dt >= 0.4 {
-		c.txRate = float64(tx-c.lastTx) / dt
-		c.rxRate = float64(rx-c.lastRx) / dt
+		if tx >= c.lastTx {
+			c.txRate = float64(tx-c.lastTx) / dt
+		} else {
+			c.txRate = 0
+		}
+		if rx >= c.lastRx {
+			c.rxRate = float64(rx-c.lastRx) / dt
+		} else {
+			c.rxRate = 0
+		}
 		c.lastTx = tx
 		c.lastRx = rx
 		c.lastTime = now

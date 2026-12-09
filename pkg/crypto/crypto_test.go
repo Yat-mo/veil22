@@ -101,35 +101,3 @@ func TestReplayFilterExact(t *testing.T) {
 		t.Fatal("expected fail-closed at capacity")
 	}
 }
-
-func TestSlidingWindow(t *testing.T) {
-	var sw SlidingWindow
-	if !sw.Check(0) {
-		t.Fatal("counter 0 must pass initially")
-	}
-	sw.Add(0)
-	if sw.Check(0) {
-		t.Fatal("duplicate counter 0 accepted")
-	}
-	// Out-of-order acceptance
-	if !sw.Check(50) {
-		t.Fatal("counter 50 must pass")
-	}
-	sw.Add(50)
-	if !sw.Check(25) {
-		t.Fatal("out-of-order counter 25 must pass")
-	}
-	// Check must NOT mutate state
-	if !sw.Check(25) {
-		t.Fatal("Check mutated sliding window")
-	}
-	sw.Add(25)
-	if sw.Check(25) {
-		t.Fatal("duplicate counter 25 accepted")
-	}
-	// Jump past window size
-	sw.Add(20000)
-	if sw.Check(50) {
-		t.Fatal("stale counter behind window accepted")
-	}
-}

@@ -1,14 +1,17 @@
 package transport
 
 import (
+	"bufio"
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	vcrypto "veil22/pkg/crypto"
 	"veil22/pkg/tlsrecord"
@@ -32,11 +35,18 @@ var (
 	ErrRecordAuthFailed = errors.New("record authentication failed")
 	ErrPlaintextTooBig  = errors.New("record plaintext exceeds 16384 bytes")
 	ErrUnexpectedType   = errors.New("unexpected TLS record type after switch")
+	ErrSeqExhausted     = errors.New("record sequence counter exhausted")
 
 	wireBufPool = sync.Pool{
 		New: func() any {
 			b := make([]byte, tlsrecord.HeaderLen+MaxRecordPlaintext+vcrypto.AEADTagSize)
 			return &b
+		},
+	}
+
+	readBufPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 64*1024)
 		},
 	}
 )
@@ -55,13 +65,14 @@ type RecordConn struct {
 	writeAEAD  cipher.AEAD
 	writeSeq   uint64
 	writeBytes uint64
+	writeErr   error // fail-closed after any write error to prevent AEAD nonce reuse
 
-	readMu    sync.Mutex
-	readKey   []byte
-	readIV    [vcrypto.NonceSize]byte
-	readAEAD  cipher.AEAD
-	readSeq   uint64
-	readBytes uint64
+	readMu   sync.Mutex
+	br       *bufio.Reader
+	readKey  []byte
+	readIV   [vcrypto.NonceSize]byte
+	readAEAD cipher.AEAD
+	readSeq  uint64
 
 	closed    atomic.Bool
 	alertSent atomic.Bool
@@ -93,6 +104,8 @@ func NewRecordConn(raw net.Conn, framing FramingMode, keys *vcrypto.SessionKeys,
 		vcrypto.Zeroize(rKey)
 		return nil, err
 	}
+	br := readBufPool.Get().(*bufio.Reader)
+	br.Reset(raw)
 	return &RecordConn{
 		raw:       raw,
 		framing:   framing,
@@ -100,30 +113,26 @@ func NewRecordConn(raw net.Conn, framing FramingMode, keys *vcrypto.SessionKeys,
 		writeKey:  wKey,
 		writeIV:   wIV,
 		writeAEAD: wAEAD,
+		br:        br,
 		readKey:   rKey,
 		readIV:    rIV,
 		readAEAD:  rAEAD,
 	}, nil
 }
 
-func (rc *RecordConn) RawConn() net.Conn { return rc.raw }
-
-func (rc *RecordConn) Framing() FramingMode { return rc.framing }
-
-func (rc *RecordConn) LocalAddr() net.Addr { return rc.raw.LocalAddr() }
-
+func (rc *RecordConn) LocalAddr() net.Addr  { return rc.raw.LocalAddr() }
 func (rc *RecordConn) RemoteAddr() net.Addr { return rc.raw.RemoteAddr() }
 
-// WriteRecord seals plaintext into a single outer wire record.
-func (rc *RecordConn) WriteRecord(plaintext []byte) error {
-	if len(plaintext) > MaxRecordPlaintext {
-		return fmt.Errorf("%w: %d", ErrPlaintextTooBig, len(plaintext))
-	}
-	rc.writeMu.Lock()
-	defer rc.writeMu.Unlock()
-
+func (rc *RecordConn) writeRecordLocked(plaintext []byte, rekeyAfter bool) error {
 	if rc.closed.Load() {
 		return net.ErrClosed
+	}
+	if rc.writeErr != nil {
+		return rc.writeErr
+	}
+	if rc.writeSeq == math.MaxUint64 {
+		rc.writeErr = ErrSeqExhausted
+		return ErrSeqExhausted
 	}
 
 	ctLen := len(plaintext) + vcrypto.AEADTagSize
@@ -149,11 +158,40 @@ func (rc *RecordConn) WriteRecord(plaintext []byte) error {
 	_, err := rc.raw.Write(buf)
 	wireBufPool.Put(bp)
 	if err != nil {
+		// Fail-closed: a partial write already emitted ciphertext under writeSeq.
+		rc.writeErr = err
 		return err
 	}
 	rc.writeSeq++
 	rc.writeBytes += uint64(len(plaintext))
+
+	if rekeyAfter {
+		newKey, newIV := vcrypto.Rekey(rc.cipher, rc.writeKey, rc.writeIV, rc.writeSeq)
+		newAEAD, kerr := vcrypto.NewAEAD(rc.cipher, newKey)
+		if kerr != nil {
+			vcrypto.Zeroize(newKey)
+			rc.writeErr = kerr
+			return kerr
+		}
+		vcrypto.Zeroize(rc.writeKey)
+		rc.writeKey = newKey
+		rc.writeIV = newIV
+		rc.writeAEAD = newAEAD
+		rc.writeSeq = 0
+		rc.writeBytes = 0
+	}
 	return nil
+}
+
+// WriteRecord seals plaintext into a single outer wire record.
+func (rc *RecordConn) WriteRecord(plaintext []byte) error {
+	if len(plaintext) > MaxRecordPlaintext {
+		return fmt.Errorf("%w: %d", ErrPlaintextTooBig, len(plaintext))
+	}
+	rc.writeMu.Lock()
+	err := rc.writeRecordLocked(plaintext, false)
+	rc.writeMu.Unlock()
+	return err
 }
 
 // WriteRecordAndRekey atomically writes plaintext (typically containing cmdRekey)
@@ -163,46 +201,32 @@ func (rc *RecordConn) WriteRecordAndRekey(plaintext []byte) error {
 		return fmt.Errorf("%w: %d", ErrPlaintextTooBig, len(plaintext))
 	}
 	rc.writeMu.Lock()
-	defer rc.writeMu.Unlock()
+	err := rc.writeRecordLocked(plaintext, true)
+	rc.writeMu.Unlock()
+	return err
+}
 
-	if rc.closed.Load() {
-		return net.ErrClosed
+// WriteRecordMaybeRekey checks rekey thresholds and writes plaintext under a single lock acquisition.
+func (rc *RecordConn) WriteRecordMaybeRekey(plaintext, rekeyFrame []byte, maxRecords, maxBytes uint64) error {
+	if len(plaintext) > MaxRecordPlaintext {
+		return fmt.Errorf("%w: %d", ErrPlaintextTooBig, len(plaintext))
 	}
-
-	ctLen := len(plaintext) + vcrypto.AEADTagSize
-	hdrLen := 2
-	if rc.framing == FramingTLS13 {
-		hdrLen = tlsrecord.HeaderLen
+	if maxRecords == 0 {
+		maxRecords = DefaultRekeyMaxRecords
 	}
-	buf := make([]byte, hdrLen, hdrLen+ctLen)
-	if rc.framing == FramingTLS13 {
-		buf[0] = tlsrecord.TypeApplicationData
-		buf[1] = 0x03
-		buf[2] = 0x03
-		binary.BigEndian.PutUint16(buf[3:5], uint16(ctLen))
-	} else {
-		binary.BigEndian.PutUint16(buf[0:2], uint16(ctLen))
+	if maxBytes == 0 {
+		maxBytes = DefaultRekeyMaxBytes
 	}
-
-	nonce := vcrypto.MakeNonce(rc.writeIV, rc.writeSeq)
-	buf = rc.writeAEAD.Seal(buf, nonce[:], plaintext, buf[:hdrLen])
-	if _, err := rc.raw.Write(buf); err != nil {
-		return err
+	rc.writeMu.Lock()
+	if rc.writeSeq >= maxRecords || rc.writeBytes >= maxBytes {
+		if err := rc.writeRecordLocked(rekeyFrame, true); err != nil {
+			rc.writeMu.Unlock()
+			return err
+		}
 	}
-	rc.writeSeq++
-	newKey, newIV := vcrypto.Rekey(rc.cipher, rc.writeKey, rc.writeIV, rc.writeSeq)
-	newAEAD, err := vcrypto.NewAEAD(rc.cipher, newKey)
-	if err != nil {
-		vcrypto.Zeroize(newKey)
-		return err
-	}
-	vcrypto.Zeroize(rc.writeKey)
-	rc.writeKey = newKey
-	rc.writeIV = newIV
-	rc.writeAEAD = newAEAD
-	rc.writeSeq = 0
-	rc.writeBytes = 0
-	return nil
+	err := rc.writeRecordLocked(plaintext, false)
+	rc.writeMu.Unlock()
+	return err
 }
 
 // ShouldRekey returns true when outgoing traffic hits the key-rotation threshold.
@@ -214,8 +238,9 @@ func (rc *RecordConn) ShouldRekey(maxRecords, maxBytes uint64) bool {
 		maxBytes = DefaultRekeyMaxBytes
 	}
 	rc.writeMu.Lock()
-	defer rc.writeMu.Unlock()
-	return rc.writeSeq >= maxRecords || rc.writeBytes >= maxBytes
+	yes := rc.writeSeq >= maxRecords || rc.writeBytes >= maxBytes
+	rc.writeMu.Unlock()
+	return yes
 }
 
 // RekeyRead advances the inbound traffic key immediately after consuming a cmdRekey frame.
@@ -236,43 +261,46 @@ func (rc *RecordConn) RekeyRead() error {
 	rc.readIV = newIV
 	rc.readAEAD = newAEAD
 	rc.readSeq = 0
-	rc.readBytes = 0
 	return nil
 }
 
 // ReadRecord reads and authenticates one outer wire record into a newly allocated slice.
-// In TLS 1.3 mode, an authentication failure emits a standard 24-byte encrypted
-// TLS 1.3 Alert record (bad_record_mac length) before closing the socket.
 func (rc *RecordConn) ReadRecord() ([]byte, error) {
 	return rc.ReadRecordInto(nil)
 }
 
 // ReadRecordInto reads and authenticates one outer wire record reusing scratch
-// capacity when large enough (zero allocation on steady-state reads).
+// capacity when large enough (zero allocation on steady-state reads, buffered I/O).
 func (rc *RecordConn) ReadRecordInto(scratch []byte) ([]byte, error) {
 	rc.readMu.Lock()
-	defer rc.readMu.Unlock()
-
-	if rc.closed.Load() {
+	if rc.closed.Load() || rc.br == nil {
+		rc.readMu.Unlock()
 		return nil, net.ErrClosed
+	}
+	if rc.readSeq == math.MaxUint64 {
+		rc.readMu.Unlock()
+		return nil, ErrSeqExhausted
 	}
 
 	var hdr []byte
 	var ctLen int
 	if rc.framing == FramingTLS13 {
 		var h [tlsrecord.HeaderLen]byte
-		if _, err := io.ReadFull(rc.raw, h[:]); err != nil {
+		if _, err := io.ReadFull(rc.br, h[:]); err != nil {
+			rc.readMu.Unlock()
 			return nil, err
 		}
 		if h[0] != tlsrecord.TypeApplicationData || h[1] != 0x03 || h[2] != 0x03 {
-			rc.sendFakeAlertLocked()
+			rc.readMu.Unlock()
+			rc.sendFakeAlert()
 			return nil, fmt.Errorf("%w: %x", ErrUnexpectedType, h[:3])
 		}
 		ctLen = int(binary.BigEndian.Uint16(h[3:5]))
 		hdr = h[:]
 	} else {
 		var h [2]byte
-		if _, err := io.ReadFull(rc.raw, h[:]); err != nil {
+		if _, err := io.ReadFull(rc.br, h[:]); err != nil {
+			rc.readMu.Unlock()
 			return nil, err
 		}
 		ctLen = int(binary.BigEndian.Uint16(h[:]))
@@ -280,8 +308,9 @@ func (rc *RecordConn) ReadRecordInto(scratch []byte) ([]byte, error) {
 	}
 
 	if ctLen < vcrypto.AEADTagSize || ctLen > MaxRecordPlaintext+vcrypto.AEADTagSize {
+		rc.readMu.Unlock()
 		if rc.framing == FramingTLS13 {
-			rc.sendFakeAlertLocked()
+			rc.sendFakeAlert()
 		}
 		return nil, ErrRecordAuthFailed
 	}
@@ -292,46 +321,42 @@ func (rc *RecordConn) ReadRecordInto(scratch []byte) ([]byte, error) {
 	} else {
 		ct = make([]byte, ctLen)
 	}
-	if _, err := io.ReadFull(rc.raw, ct); err != nil {
+	if _, err := io.ReadFull(rc.br, ct); err != nil {
+		rc.readMu.Unlock()
 		return nil, err
 	}
 
 	nonce := vcrypto.MakeNonce(rc.readIV, rc.readSeq)
 	pt, err := rc.readAEAD.Open(ct[:0], nonce[:], ct, hdr)
 	if err != nil {
+		rc.readMu.Unlock()
 		if rc.framing == FramingTLS13 {
-			rc.sendFakeAlertLocked()
+			rc.sendFakeAlert()
 		}
 		return nil, ErrRecordAuthFailed
 	}
 	rc.readSeq++
-	rc.readBytes += uint64(len(pt))
+	rc.readMu.Unlock()
 	return pt, nil
 }
 
-func (rc *RecordConn) sendFakeAlertLocked() {
+// sendFakeAlert writes a 24B encrypted TLS 1.3 alert synchronously (never called while holding readMu).
+func (rc *RecordConn) sendFakeAlert() {
 	if rc.framing != FramingTLS13 || !rc.alertSent.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
-		rc.writeMu.Lock()
-		defer rc.writeMu.Unlock()
-		if !rc.closed.Load() {
-			_, _ = rc.raw.Write(tlsrecord.BuildFakeEncryptedAlertRecord())
-		}
-	}()
+	rc.writeMu.Lock()
+	if !rc.closed.Load() {
+		_ = rc.raw.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
+		_, _ = rc.raw.Write(tlsrecord.BuildFakeEncryptedAlertRecord())
+	}
+	rc.writeMu.Unlock()
 }
 
 // CloseWithAlert sends a 24-byte encrypted TLS 1.3 close_notify-sized record
 // (in FramingTLS13 mode) and shuts down the connection cleanly.
 func (rc *RecordConn) CloseWithAlert() error {
-	if rc.framing == FramingTLS13 && rc.alertSent.CompareAndSwap(false, true) {
-		rc.writeMu.Lock()
-		if !rc.closed.Load() {
-			_, _ = rc.raw.Write(tlsrecord.BuildFakeEncryptedAlertRecord())
-		}
-		rc.writeMu.Unlock()
-	}
+	rc.sendFakeAlert()
 	return rc.Close()
 }
 
@@ -347,6 +372,11 @@ func (rc *RecordConn) Close() error {
 	rc.readMu.Lock()
 	vcrypto.Zeroize(rc.readKey)
 	vcrypto.Zeroize(rc.readIV[:])
+	if rc.br != nil {
+		rc.br.Reset(nil)
+		readBufPool.Put(rc.br)
+		rc.br = nil
+	}
 	rc.readMu.Unlock()
 	return err
 }

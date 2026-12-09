@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,13 +82,21 @@ func BoolDefault(p *bool, def bool) bool {
 	return *p
 }
 
-func LoadServerConfig(path string) (*ServerConfig, error) {
+func loadJSON[T any](path string) (*T, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var c ServerConfig
-	if err := json.Unmarshal(b, &c); err != nil {
+	var out T
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func LoadServerConfig(path string) (*ServerConfig, error) {
+	c, err := loadJSON[ServerConfig](path)
+	if err != nil {
 		return nil, err
 	}
 	if c.Mode == "" {
@@ -95,16 +105,12 @@ func LoadServerConfig(path string) (*ServerConfig, error) {
 	if c.Listen == "" {
 		c.Listen = "0.0.0.0:443"
 	}
-	return &c, nil
+	return c, nil
 }
 
 func LoadClientConfig(path string) (*ClientConfig, error) {
-	b, err := os.ReadFile(path)
+	c, err := loadJSON[ClientConfig](path)
 	if err != nil {
-		return nil, err
-	}
-	var c ClientConfig
-	if err := json.Unmarshal(b, &c); err != nil {
 		return nil, err
 	}
 	if c.Mode == "" {
@@ -113,7 +119,17 @@ func LoadClientConfig(path string) (*ClientConfig, error) {
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:1080"
 	}
-	return &c, nil
+	return c, nil
+}
+
+func boundedMaxTimeDiff(sec int) (time.Duration, error) {
+	if sec < 0 || sec > 86400 {
+		return 0, fmt.Errorf("max_time_diff_sec %d out of range [0, 86400]", sec)
+	}
+	if sec == 0 {
+		return vcrypto.DefaultMaxTimeDiff, nil
+	}
+	return time.Duration(sec) * time.Second, nil
 }
 
 func (c *ServerConfig) BuildKeys() (*ecdh.PrivateKey, [vcrypto.PSKSize]byte, map[[vcrypto.UserIDSize]byte]transport.UserEntry, *padding.Scheme, error) {
@@ -122,6 +138,7 @@ func (c *ServerConfig) BuildKeys() (*ecdh.PrivateKey, [vcrypto.PSKSize]byte, map
 	if err != nil {
 		return nil, iPSK, nil, nil, fmt.Errorf("private_key: %w", err)
 	}
+	defer vcrypto.Zeroize(privBytes)
 	priv, err := vcrypto.ParseX25519Private(privBytes)
 	if err != nil {
 		return nil, iPSK, nil, nil, fmt.Errorf("private_key: %w", err)
@@ -131,6 +148,7 @@ func (c *ServerConfig) BuildKeys() (*ecdh.PrivateKey, [vcrypto.PSKSize]byte, map
 		return nil, iPSK, nil, nil, fmt.Errorf("identity_psk: %w", err)
 	}
 	copy(iPSK[:], iBytes)
+	vcrypto.Zeroize(iBytes)
 
 	users := make(map[[vcrypto.UserIDSize]byte]transport.UserEntry)
 	if len(c.Users) == 0 {
@@ -144,11 +162,15 @@ func (c *ServerConfig) BuildKeys() (*ecdh.PrivateKey, [vcrypto.PSKSize]byte, map
 			}
 			var uPSK [vcrypto.PSKSize]byte
 			copy(uPSK[:], ub)
+			vcrypto.Zeroize(ub)
 			name := uc.Name
 			if name == "" {
 				name = fmt.Sprintf("user-%d", i)
 			}
 			u := transport.NewUserEntry(name, uPSK)
+			if prev, dup := users[u.ID]; dup {
+				return nil, iPSK, nil, nil, fmt.Errorf("users[%d] (%s) duplicates user ID of %q", i, name, prev.Name)
+			}
 			users[u.ID] = u
 		}
 	}
@@ -178,13 +200,17 @@ func (c *ServerConfig) BuildPhantomConfig() (*transport.PhantomServerConfig, err
 	for k, v := range c.SNIDecoys {
 		sniDecoys[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
 	}
-	maxDiff := vcrypto.DefaultMaxTimeDiff
-	if c.MaxTimeDiffSec > 0 {
-		maxDiff = time.Duration(c.MaxTimeDiffSec) * time.Second
+	maxDiff, err := boundedMaxTimeDiff(c.MaxTimeDiffSec)
+	if err != nil {
+		return nil, err
 	}
 	nstGrace := 120 * time.Millisecond
+	nstMax := 250 * time.Millisecond
 	if c.NSTGraceMs > 0 {
 		nstGrace = time.Duration(c.NSTGraceMs) * time.Millisecond
+		if nstGrace > nstMax {
+			nstMax = nstGrace
+		}
 	} else if c.NSTGraceMs < 0 {
 		nstGrace = -1
 	}
@@ -197,6 +223,7 @@ func (c *ServerConfig) BuildPhantomConfig() (*transport.PhantomServerConfig, err
 		SNIDecoys:     sniDecoys,
 		MaxTimeDiff:   maxDiff,
 		NSTGrace:      nstGrace,
+		NSTMaxGrace:   nstMax,
 		PaddingScheme: sc,
 		Replay:        vcrypto.NewReplayFilter(maxDiff*2, vcrypto.DefaultReplayMaxEntries),
 	}, nil
@@ -207,9 +234,9 @@ func (c *ServerConfig) BuildDirectConfig() (*transport.DirectServerConfig, error
 	if err != nil {
 		return nil, err
 	}
-	maxDiff := vcrypto.DefaultMaxTimeDiff
-	if c.MaxTimeDiffSec > 0 {
-		maxDiff = time.Duration(c.MaxTimeDiffSec) * time.Second
+	maxDiff, err := boundedMaxTimeDiff(c.MaxTimeDiffSec)
+	if err != nil {
+		return nil, err
 	}
 	cs := transport.CloseFINDrain
 	if strings.EqualFold(c.CloseStrategy, "rst") {
@@ -241,6 +268,7 @@ func (c *ClientConfig) ParseKeys() (*ecdh.PublicKey, [vcrypto.PSKSize]byte, [vcr
 		return nil, iPSK, uPSK, 0, nil, fmt.Errorf("user_psk: %w", err)
 	}
 	copy(uPSK[:], uBytes)
+	vcrypto.Zeroize(uBytes)
 	if strings.TrimSpace(c.IdentityPSK) == "" {
 		iPSK = uPSK
 	} else {
@@ -249,6 +277,7 @@ func (c *ClientConfig) ParseKeys() (*ecdh.PublicKey, [vcrypto.PSKSize]byte, [vcr
 			return nil, iPSK, uPSK, 0, nil, fmt.Errorf("identity_psk: %w", err)
 		}
 		copy(iPSK[:], iBytes)
+		vcrypto.Zeroize(iBytes)
 	}
 	cid, err := vcrypto.ParseCipherID(c.Cipher)
 	if err != nil {
@@ -309,24 +338,37 @@ func ParseURI(raw string) (*ClientConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.Scheme != "veil22" {
+	if !strings.EqualFold(u.Scheme, "veil22") {
 		return nil, fmt.Errorf("unexpected URI scheme %q (expected veil22)", u.Scheme)
 	}
 	if u.User == nil || u.User.Username() == "" {
 		return nil, errors.New("URI missing user PSK")
 	}
-	if u.Host == "" {
-		return nil, errors.New("URI missing server host:port")
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" {
+		return nil, fmt.Errorf("URI server must be host:port (got %q)", u.Host)
+	}
+	pNum, err := strconv.Atoi(portStr)
+	if err != nil || pNum < 1 || pNum > 65535 {
+		return nil, fmt.Errorf("URI invalid port %q", portStr)
 	}
 	q := u.Query()
-	pq := q.Get("pq") != "0"
-	mode := q.Get("mode")
+	pqStr := strings.ToLower(strings.TrimSpace(q.Get("pq")))
+	pq := pqStr != "0" && pqStr != "false"
+	mode := strings.TrimSpace(q.Get("mode"))
 	if mode == "" {
 		mode = ModePhantomTLS
 	}
+	if mode != ModePhantomTLS && mode != ModeDirectAEAD {
+		return nil, fmt.Errorf("unsupported mode %q (expected %s or %s)", mode, ModePhantomTLS, ModeDirectAEAD)
+	}
 	var conns int
-	if cs := q.Get("conns"); cs != "" {
-		_, _ = fmt.Sscanf(cs, "%d", &conns)
+	if cs := strings.TrimSpace(q.Get("conns")); cs != "" {
+		n, perr := strconv.Atoi(cs)
+		if perr != nil || n < 1 || n > 16 {
+			return nil, fmt.Errorf("invalid conns %q (expected 1-16)", cs)
+		}
+		conns = n
 	}
 	return &ClientConfig{
 		Listen:          "127.0.0.1:1080",

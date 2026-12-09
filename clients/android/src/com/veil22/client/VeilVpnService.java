@@ -26,10 +26,12 @@ import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 
 public class VeilVpnService extends VpnService {
     public static final String ACTION_START = "com.veil22.client.START";
@@ -48,8 +50,11 @@ public class VeilVpnService extends VpnService {
     public static volatile String lastError = "";
     public static volatile int statsPort = 0;
     public static volatile String statsToken = "";
-    public static final CopyOnWriteArrayList<String> logBuffer = new CopyOnWriteArrayList<>();
+    private static final Object logLock = new Object();
+    private static final ArrayDeque<String> logBuffer = new ArrayDeque<>(128);
 
+    private final Object engineLock = new Object();
+    private long engineGen = 0;
     private ParcelFileDescriptor vpnInterface;
     private java.lang.Process engineProc;
     private LocalServerSocket tunServer;
@@ -57,10 +62,22 @@ public class VeilVpnService extends VpnService {
     private static void appendLog(String line) {
         if (line == null) return;
         line = line.trim();
-        if (line.isEmpty() || line.contains("veil22://")) return; // never leak URI secrets
-        logBuffer.add(line);
-        while (logBuffer.size() > 120) {
-            logBuffer.remove(0);
+        if (line.isEmpty() || line.toLowerCase(Locale.ROOT).contains("veil22://")) return; // never leak URI secrets
+        synchronized (logLock) {
+            if (logBuffer.size() >= 120) logBuffer.removeFirst();
+            logBuffer.addLast(line);
+        }
+    }
+
+    public static List<String> getLogsSnapshot() {
+        synchronized (logLock) {
+            return new ArrayList<>(logBuffer);
+        }
+    }
+
+    public static void clearLogs() {
+        synchronized (logLock) {
+            logBuffer.clear();
         }
     }
 
@@ -89,7 +106,9 @@ public class VeilVpnService extends VpnService {
             }
             return START_STICKY;
         }
-        boolean wantVpn = intent == null || intent.getBooleanExtra(EXTRA_VPN_MODE, true);
+        boolean wantVpn = intent == null
+                ? new NodeStore(this).isVpnMode()
+                : intent.getBooleanExtra(EXTRA_VPN_MODE, true);
         startEngine(wantVpn);
         return START_STICKY;
     }
@@ -108,27 +127,31 @@ public class VeilVpnService extends VpnService {
     }
 
     private void startEngine(boolean wantVpn) {
-        stopEngine();
-        starting = true;
-        lastError = "";
-        logBuffer.clear();
+        final long gen;
+        synchronized (engineLock) {
+            stopEngineLocked();
+            gen = ++engineGen;
+            starting = true;
+            lastError = "";
+            clearLogs();
+        }
+        // Always enter foreground before any early stopSelf() to avoid Android 12+ ForegroundServiceDidNotStartInTimeException.
+        startForegroundCompat(buildNotification("Veil22 啟動中…"));
         requestTileSync(this);
 
         NodeStore store = new NodeStore(this);
         NodeStore.Node node = store.getSelectedNode();
         if (node == null || node.uri.isEmpty()) {
-            starting = false;
             lastError = "請先匯入一個 veil22:// 節點";
-            requestTileSync(this);
+            stopEngine();
             stopSelf();
             return;
         }
 
         File bin = new File(getApplicationInfo().nativeLibraryDir, "libveil22.so");
         if (!bin.exists()) {
-            starting = false;
             lastError = "找不到內嵌引擎 libveil22.so";
-            requestTileSync(this);
+            stopEngine();
             stopSelf();
             return;
         }
@@ -139,8 +162,7 @@ public class VeilVpnService extends VpnService {
 
         activeNodeName = node.name;
         activeVpnMode = wantVpn;
-        startForegroundCompat(buildNotification(
-                (wantVpn ? "VPN 連線中：" : "本地代理啟動中：") + node.name));
+        updateNotification((wantVpn ? "VPN 連線中：" : "本地代理啟動中：") + node.name);
 
         int port = store.getListenPort();
         String listenHost = store.isAllowLan() ? "0.0.0.0" : "127.0.0.1";
@@ -167,7 +189,7 @@ public class VeilVpnService extends VpnService {
                 String selfPkg = getPackageName();
                 String perMode = store.getPerAppMode();
                 Set<String> perPkgs = store.getPerAppPackages();
-                if ("only".equals(perMode) && !perPkgs.isEmpty()) {
+                if ("only".equals(perMode)) {
                     int allowed = 0;
                     for (String pkg : perPkgs) {
                         if (selfPkg.equals(pkg)) continue;
@@ -178,7 +200,10 @@ public class VeilVpnService extends VpnService {
                         }
                     }
                     if (allowed == 0) {
-                        b.addDisallowedApplication(selfPkg);
+                        lastError = "「僅代理選中 App」模式未選擇有效應用程式";
+                        stopEngine();
+                        stopSelf();
+                        return;
                     }
                 } else {
                     b.addDisallowedApplication(selfPkg);
@@ -217,8 +242,6 @@ public class VeilVpnService extends VpnService {
         List<String> cmd = new ArrayList<>();
         cmd.add(bin.getAbsolutePath());
         cmd.add("client");
-        cmd.add("-uri");
-        cmd.add(node.uri);
         cmd.add("-l");
         cmd.add(listenHost + ":" + port);
         cmd.add("-conns");
@@ -234,8 +257,6 @@ public class VeilVpnService extends VpnService {
         }
         cmd.add("-stats");
         cmd.add("127.0.0.1:" + sPort);
-        cmd.add("-token");
-        cmd.add(token);
         if (!bootstrapDns.isEmpty()) {
             cmd.add("-dns");
             cmd.add(bootstrapDns);
@@ -249,16 +270,25 @@ public class VeilVpnService extends VpnService {
 
         try {
             ProcessBuilder pb = new ProcessBuilder(cmd);
+            // Pass secrets via environment instead of /proc/<pid>/cmdline argv.
+            pb.environment().put("VEIL22_URI", node.uri);
+            pb.environment().put("VEIL22_STATS_TOKEN", token);
             pb.redirectErrorStream(true);
-            engineProc = pb.start();
-            starting = false;
-            running = true;
+            final java.lang.Process pRef = pb.start();
+            synchronized (engineLock) {
+                if (engineGen != gen) {
+                    reapAsync(pRef);
+                    return;
+                }
+                engineProc = pRef;
+                starting = false;
+                running = true;
+            }
             String routeLabel = NodeStore.routeModeShort(routeMode);
             appendLog("已啟動 " + node.name + " (" + (wantVpn ? "VPN" : "代理 " + listenHost + ":" + port) + " · " + routeLabel + ")");
             updateNotification((wantVpn ? "VPN " : "代理 :" + port + " ") + routeLabel + " · " + node.name);
             requestTileSync(this);
 
-            final java.lang.Process pRef = engineProc;
             new Thread(() -> {
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(pRef.getInputStream()))) {
                     String line;
@@ -269,10 +299,16 @@ public class VeilVpnService extends VpnService {
                 }
                 try {
                     int code = pRef.waitFor();
-                    if (engineProc == pRef && running) {
-                        lastError = "引擎已退出 (code " + code + ")";
-                        running = false;
-                        stopEngine();
+                    boolean crashed;
+                    synchronized (engineLock) {
+                        crashed = (engineGen == gen && engineProc == pRef && running);
+                        if (crashed) {
+                            lastError = "引擎已退出 (code " + code + ")";
+                            stopEngineLocked();
+                        }
+                    }
+                    if (crashed) {
+                        finishStopForeground();
                         stopSelf();
                     }
                 } catch (InterruptedException ignored) {
@@ -288,22 +324,51 @@ public class VeilVpnService extends VpnService {
 
     private void serveTunFd(LocalServerSocket server, FileDescriptor fd) {
         try {
-            LocalSocket cli = server.accept();
-            cli.setFileDescriptorsForSend(new FileDescriptor[]{fd});
-            cli.getOutputStream().write(1);
-            cli.getOutputStream().flush();
-            cli.setSoTimeout(3000);
-            try { cli.getInputStream().read(); } catch (Exception ignored) {}
-            cli.close();
-            server.close();
+            final int myUid = Process.myUid();
+            while (true) {
+                LocalSocket cli = server.accept();
+                try {
+                    if (cli.getPeerCredentials().getUid() != myUid) {
+                        appendLog("[tun-fd-err] rejected unauthorized peer UID");
+                        continue;
+                    }
+                    cli.setFileDescriptorsForSend(new FileDescriptor[]{fd});
+                    cli.getOutputStream().write(1);
+                    cli.getOutputStream().flush();
+                    cli.setSoTimeout(3000);
+                    try { cli.getInputStream().read(); } catch (Exception ignored) {}
+                    break;
+                } finally {
+                    try { cli.close(); } catch (Exception ignored) {}
+                }
+            }
         } catch (Exception e) {
             if (running) {
                 appendLog("[tun-fd-err] " + e.getMessage());
             }
+        } finally {
+            try { server.close(); } catch (Exception ignored) {}
         }
     }
 
-    private void stopEngine() {
+    private static void reapAsync(final java.lang.Process p) {
+        try { p.destroy(); } catch (Exception ignored) {}
+        Thread t = new Thread(() -> {
+            try {
+                if (!p.waitFor(800, TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly();
+                    p.waitFor(500, TimeUnit.MILLISECONDS);
+                }
+            } catch (Exception ignored) {
+                try { p.destroyForcibly(); } catch (Exception ignored2) {}
+            }
+        }, "veil22-reap");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void stopEngineLocked() {
+        engineGen++;
         starting = false;
         running = false;
         statsPort = 0;
@@ -316,26 +381,27 @@ public class VeilVpnService extends VpnService {
         if (engineProc != null) {
             java.lang.Process p = engineProc;
             engineProc = null;
-            try {
-                p.destroy();
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    if (!p.waitFor(800, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                        p.destroyForcibly();
-                    }
-                }
-            } catch (Exception ignored) {
-                try { p.destroyForcibly(); } catch (Exception ignored2) {}
-            }
+            reapAsync(p);
         }
         if (vpnInterface != null) {
             try { vpnInterface.close(); } catch (Exception ignored) {}
             vpnInterface = null;
         }
+    }
+
+    private void finishStopForeground() {
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Exception ignored) {
         }
         requestTileSync(this);
+    }
+
+    private void stopEngine() {
+        synchronized (engineLock) {
+            stopEngineLocked();
+        }
+        finishStopForeground();
     }
 
     private String discoverSystemDns() {

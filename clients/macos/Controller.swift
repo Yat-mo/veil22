@@ -1,5 +1,4 @@
 import AppKit
-import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -15,9 +14,8 @@ final class VeilController: ObservableObject {
     @Published var systemProxyActive: Bool = false
     @Published var toast: String?
 
-    // Live dashboard histories (Bettbox-style sparklines)
+    // Live dashboard histories
     @Published var rxHistory: [Double] = Array(repeating: 0, count: 28)
-    @Published var txHistory: [Double] = Array(repeating: 0, count: 28)
     @Published var connHistory: [Double] = Array(repeating: 0, count: 12)
     @Published var memHistory: [Double] = Array(repeating: 0, count: 20)
 
@@ -48,45 +46,59 @@ final class VeilController: ObservableObject {
     @Published var ruleTestInput: String = ""
     @Published var ruleTestProto: String = "tcp"
     @Published var ruleTestResult: RuleTestReply?
-    @Published var testingRule: Bool = false
 
     // Connections & Logs
     @Published var connections: [ConnRecord] = []
-    @Published var connFilter: String = "all" // all | proxy | direct | reject
+    @Published var connFilter: String = "all"
     @Published var connSearch: String = ""
     @Published var logs: [String] = []
-    @Published var logFilter: String = "all" // all | conn | route | err
+    @Published var logFilter: String = "all"
 
-    // Popover & Settings state
-    @Published var showPopoverSettings: Bool = false
     @Published var portText: String = "10808"
 
     var onStateChange: ((ConnectionPhase) -> Void)?
     var onOpenMainWindow: (() -> Void)?
     var onThemeChange: ((String) -> Void)?
 
+    // Dedicated direct loopback session — never routes Bearer token through system proxy.
+    private let loopbackSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.httpShouldSetCookies = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+    private let decoder = JSONDecoder()
+    private let encoder = JSONEncoder()
+    private let prettyEncoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted]
+        return e
+    }()
+    private let pingQueue = DispatchQueue(label: "com.veil22.ping", qos: .utility, attributes: .concurrent)
+
     private var process: Process?
     private var statsPort: Int = 0
     private var statsToken: String = ""
+    private var activeEnginePort: Int = 10808
+    private var sessionGen: UInt64 = 0
     private var pollTimer: Timer?
-    private var pollTick: Int = 0
+    private var pollInFlight: Bool = false
+    private var uiVisible: Bool = true
+    private var restartTask: Task<Void, Never>?
     private var proxyServicesTouched: [String] = []
-    private var settingsURL: URL
-    private var rulesURL: URL
-    private var persistenceEnabled: Bool
+    private var cachedLANIP: String?
+    private var hasShutDown: Bool = false
+    private let settingsURL: URL
+    private let rulesURL: URL
 
-    init(loadDisk: Bool = true) {
-        self.persistenceEnabled = loadDisk
+    init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
             .appendingPathComponent("Veil22", isDirectory: true)
-        if loadDisk {
-            try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        }
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         settingsURL = base.appendingPathComponent("settings.json")
         rulesURL = base.appendingPathComponent("rules.json")
-        if loadDisk {
-            loadSettings()
-        }
+        loadSettings()
         syncTextBuffersFromSettings()
     }
 
@@ -95,6 +107,20 @@ final class VeilController: ObservableObject {
         customRulesText = settings.ruleOptions.custom_rules.joined(separator: "\n")
         bypassDomainsText = settings.bypassDomains.joined(separator: "\n")
         directDNSText = settings.ruleOptions.direct_dns.joined(separator: ", ")
+        cachedLANIP = primaryLANIP()
+    }
+
+    func setUIVisible(_ visible: Bool) {
+        uiVisible = visible
+        if visible {
+            cachedLANIP = primaryLANIP()
+            if process != nil && pollTimer == nil {
+                startPolling()
+            }
+        } else if phase == .running {
+            pollTimer?.invalidate()
+            pollTimer = nil
+        }
     }
 
     var selectedProfile: NodeProfile? {
@@ -130,34 +156,38 @@ final class VeilController: ObservableObject {
         case "route":
             return logs.filter { $0.contains("[route]") || $0.contains("[rules]") }
         case "err":
-            return logs.filter { $0.contains("err") || $0.contains("fail") || $0.contains("warn") || $0.contains("失敗") || $0.contains("錯誤") }
+            return logs.filter {
+                let l = $0.lowercased()
+                return l.contains("err") || l.contains("fail") || l.contains("warn")
+                    || $0.contains("失敗") || $0.contains("錯誤")
+            }
         default:
             return logs
         }
     }
 
     var listenAddress: String {
-        let host = settings.allowLAN ? "0.0.0.0" : "127.0.0.1"
-        return "\(host):\(settings.listenPort)"
+        "\(settings.allowLAN ? "0.0.0.0" : "127.0.0.1"):\(settings.listenPort)"
     }
 
     var effectiveBypassDomains: [String] {
-        if settings.routeMode == "global" {
-            return ["127.0.0.1", "localhost", "[::1]"]
-        }
-        return settings.bypassDomains
+        settings.routeMode == "global" ? ["127.0.0.1", "localhost", "[::1]"] : settings.bypassDomains
     }
 
     var customRuleCount: Int {
         if let st = status?.custom_rule_count { return st }
         return settings.ruleOptions.custom_rules.filter {
             let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("//") && t.lowercased() != "rules:" && t.lowercased() != "payload:"
+            let l = t.lowercased()
+            return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("//") && l != "rules:" && l != "payload:"
         }.count
     }
 
     var lanIPDisplay: String {
-        primaryLANIP() ?? "127.0.0.1"
+        if let c = cachedLANIP { return c }
+        let ip = primaryLANIP()
+        cachedLANIP = ip
+        return ip ?? "127.0.0.1"
     }
 
     var memMBDisplay: String {
@@ -165,48 +195,57 @@ final class VeilController: ObservableObject {
         return String(format: "%.1f MB", Double(b) / (1024 * 1024))
     }
 
-    // MARK: - Persistence
+    // MARK: - Persistence & Small Helpers
+
+    private func resetHistories() {
+        rxHistory = Array(repeating: 0, count: 28)
+        connHistory = Array(repeating: 0, count: 12)
+        memHistory = Array(repeating: 0, count: 20)
+    }
+
+    private func appendCapped(_ arr: inout [Double], _ value: Double, limit: Int) {
+        arr.append(value.isFinite ? max(0, value) : 0)
+        if arr.count > limit { arr.removeFirst(arr.count - limit) }
+    }
+
+    private func copy(_ text: String, toast msg: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        showToast(msg)
+    }
 
     func loadSettings() {
         guard let data = try? Data(contentsOf: settingsURL),
-              let decoded = try? JSONDecoder().decode(StoredSettings.self, from: data) else {
+              let decoded = try? decoder.decode(StoredSettings.self, from: data) else {
             return
         }
         settings = decoded
     }
 
     func saveSettings() {
-        guard persistenceEnabled else { return }
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted]
-        if let data = try? enc.encode(settings) {
-            try? data.write(to: settingsURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: settingsURL.path)
+        if let data = try? prettyEncoder.encode(settings) {
+            try? writePrivateAtomically(data, to: settingsURL)
         }
         writeRulesFile()
     }
 
     @discardableResult
     private func writeRulesFile() -> URL? {
-        guard persistenceEnabled else { return nil }
-        if let data = try? JSONEncoder().encode(settings.ruleOptions) {
-            try? data.write(to: rulesURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rulesURL.path)
+        guard let data = try? encoder.encode(settings.ruleOptions) else { return nil }
+        do {
+            try writePrivateAtomically(data, to: rulesURL)
             return rulesURL
+        } catch {
+            return nil
         }
-        return nil
     }
 
     func showToast(_ msg: String) {
-        withAnimation(.easeOut(duration: 0.16)) {
-            toast = msg
-        }
+        withAnimation(.easeOut(duration: 0.16)) { toast = msg }
         Task {
             try? await Task.sleep(nanoseconds: 2_300_000_000)
             if toast == msg {
-                withAnimation(.easeIn(duration: 0.16)) {
-                    toast = nil
-                }
+                withAnimation(.easeIn(duration: 0.16)) { toast = nil }
             }
         }
     }
@@ -234,10 +273,15 @@ final class VeilController: ObservableObject {
         showImport = true
     }
 
+    func dismissImportModal() {
+        editingProfileID = nil
+        showImport = false
+    }
+
     func saveImportModal() -> Bool {
         if let eid = editingProfileID {
             guard var updated = NodeProfile.parse(uri: importURI, fallbackName: importName) else {
-                showToast("無效的 veil22:// 連結")
+                showToast("無效的 veil22:// 連結（需含埠號與金鑰）")
                 return false
             }
             updated.id = eid
@@ -256,8 +300,7 @@ final class VeilController: ObservableObject {
                 return true
             }
         }
-        let added = importBatch(importURI, customName: importName)
-        if added > 0 {
+        if importBatch(importURI, customName: importName) > 0 {
             importName = ""
             importURI = ""
             showImport = false
@@ -270,24 +313,21 @@ final class VeilController: ObservableObject {
     func importBatch(_ raw: String, customName: String? = nil) -> Int {
         let parsed = NodeProfile.parseBatch(raw, customName: customName)
         guard !parsed.isEmpty else {
-            showToast("無效的 veil22:// 連結")
+            showToast("無效的 veil22:// 連結（需含埠號與金鑰）")
             return 0
         }
         settings.profiles.append(contentsOf: parsed)
-        if settings.selectedID == nil || parsed.count == 1 {
+        if settings.selectedID == nil || (parsed.count == 1 && phase != .running && phase != .starting) {
             settings.selectedID = parsed.last?.id
         }
         saveSettings()
-        if parsed.count == 1 {
-            showToast("已新增：\(parsed[0].name)")
-        } else {
-            showToast("已批次匯入 \(parsed.count) 個節點")
-        }
+        showToast(parsed.count == 1 ? "已新增：\(parsed[0].name)" : "已批次匯入 \(parsed.count) 個節點")
         return parsed.count
     }
 
     func pasteFromClipboard() {
-        if let str = NSPasteboard.general.string(forType: .string), str.contains("veil22://") {
+        if let str = NSPasteboard.general.string(forType: .string),
+           str.range(of: "veil22://", options: .caseInsensitive) != nil {
             _ = importBatch(str)
         } else {
             beginAddNode()
@@ -296,9 +336,7 @@ final class VeilController: ObservableObject {
     }
 
     func copyProfileURI(_ prof: NodeProfile) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(prof.uri, forType: .string)
-        showToast("已複製連結：\(prof.name)")
+        copy(prof.uri, toast: "已複製連結：\(prof.name)")
     }
 
     func deleteProfile(_ prof: NodeProfile) {
@@ -327,11 +365,10 @@ final class VeilController: ObservableObject {
            FileManager.default.isExecutableFile(atPath: res.path) {
             return res
         }
-        let siblings = [
+        return [
             Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("veil22"),
             URL(fileURLWithPath: "/usr/local/bin/veil22"),
-        ]
-        return siblings.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        ].first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
     func toggle() {
@@ -342,14 +379,19 @@ final class VeilController: ObservableObject {
     }
 
     func restart() {
+        restartTask?.cancel()
         stop()
-        Task {
+        let gen = sessionGen
+        restartTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 220_000_000)
-            start()
+            guard !Task.isCancelled, let self, self.sessionGen == gen else { return }
+            self.start()
         }
     }
 
     func start() {
+        restartTask?.cancel()
+        restartTask = nil
         guard let prof = selectedProfile else {
             phase = .failed("請先匯入一個 veil22:// 節點")
             onStateChange?(phase)
@@ -364,32 +406,32 @@ final class VeilController: ObservableObject {
         stopProcessOnly()
         saveSettings()
 
+        sessionGen &+= 1
+        let gen = sessionGen
         let sPort = findFreeLoopbackPort()
         let token = randomHexToken()
         statsPort = sPort
         statsToken = token
+        activeEnginePort = max(1024, min(65535, settings.listenPort))
         pingMs = nil
         status = nil
         ipInfo = nil
         ipError = nil
         connections = []
-        rxHistory = Array(repeating: 0, count: 28)
-        txHistory = Array(repeating: 0, count: 28)
-        connHistory = Array(repeating: 0, count: 12)
-        memHistory = Array(repeating: 0, count: 20)
+        resetHistories()
         logs = ["正在啟動 \(prof.name) (\(prof.server))…"]
         phase = .starting
         onStateChange?(phase)
 
+        let clampedConns = max(1, min(16, settings.poolConnections))
+        let clampedWinKB = max(1, min(64, settings.streamWindowMB)) * 1024
         var args = [
             "client",
-            "-uri", prof.uri,
-            "-l", listenAddress,
-            "-conns", "\(max(1, min(16, settings.poolConnections)))",
-            "-win-kb", "\(max(512, settings.streamWindowMB * 1024))",
+            "-l", "\(settings.allowLAN ? "0.0.0.0" : "127.0.0.1"):\(activeEnginePort)",
+            "-conns", "\(clampedConns)",
+            "-win-kb", "\(clampedWinKB)",
             "-route", settings.routeMode,
             "-stats", "127.0.0.1:\(sPort)",
-            "-token", token,
         ]
         if let rURL = writeRulesFile() {
             args.append(contentsOf: ["-rules", rURL.path])
@@ -398,6 +440,11 @@ final class VeilController: ObservableObject {
         let p = Process()
         p.executableURL = bin
         p.arguments = args
+        // Pass secrets via environment instead of ps/argv command line.
+        var env = ProcessInfo.processInfo.environment
+        env["VEIL22_URI"] = prof.uri
+        env["VEIL22_STATS_TOKEN"] = token
+        p.environment = env
 
         let errPipe = Pipe()
         p.standardError = errPipe
@@ -405,15 +452,23 @@ final class VeilController: ObservableObject {
 
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
             let data = fh.availableData
-            guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
-            let lines = str.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            if data.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            guard let str = String(data: data, encoding: .utf8) else { return }
+            let filtered = str.components(separatedBy: .newlines).compactMap { raw -> String? in
+                let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !t.isEmpty, t.range(of: "veil22://", options: .caseInsensitive) == nil else { return nil }
+                return t
+            }
+            guard !filtered.isEmpty else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                for line in lines {
-                    if line.contains("veil22://") { continue }
-                    self.logs.append(line)
-                    if self.logs.count > 120 { self.logs.removeFirst(self.logs.count - 120) }
-                }
+                guard let self, self.sessionGen == gen else { return }
+                var next = self.logs
+                next.append(contentsOf: filtered)
+                if next.count > 120 { next.removeFirst(next.count - 120) }
+                self.logs = next
             }
         }
 
@@ -445,12 +500,16 @@ final class VeilController: ObservableObject {
                 setSystemProxy(true, silent: true)
             }
         } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
             phase = .failed("啟動失敗：\(error.localizedDescription)")
             onStateChange?(phase)
         }
     }
 
     func stop() {
+        restartTask?.cancel()
+        restartTask = nil
+        sessionGen &+= 1
         if systemProxyActive {
             setSystemProxy(false, silent: true)
         }
@@ -460,17 +519,23 @@ final class VeilController: ObservableObject {
         pingMs = nil
         ipInfo = nil
         ipError = nil
-        rxHistory = Array(repeating: 0, count: 28)
-        txHistory = Array(repeating: 0, count: 28)
-        connHistory = Array(repeating: 0, count: 12)
-        memHistory = Array(repeating: 0, count: 20)
+        resetHistories()
         onStateChange?(.stopped)
     }
 
     func shutdownForQuit() {
+        guard !hasShutDown else { return }
+        hasShutDown = true
+        restartTask?.cancel()
         if systemProxyActive {
-            _ = SystemProxyHelper.apply(enabled: false, port: settings.listenPort, services: proxyServicesTouched, bypassDomains: [])
+            _ = SystemProxyHelper.apply(
+                enabled: false,
+                port: activeEnginePort,
+                services: proxyServicesTouched,
+                bypassDomains: []
+            )
             systemProxyActive = false
+            proxyServicesTouched = []
         }
         stopProcessOnly()
     }
@@ -478,6 +543,7 @@ final class VeilController: ObservableObject {
     private func stopProcessOnly() {
         pollTimer?.invalidate()
         pollTimer = nil
+        pollInFlight = false
         guard let p = process else { return }
         process = nil
         if p.isRunning {
@@ -489,37 +555,45 @@ final class VeilController: ObservableObject {
     }
 
     func setSystemProxy(_ enable: Bool, silent: Bool = false) {
-        let svcs = enable ? SystemProxyHelper.activeServices() : (proxyServicesTouched.isEmpty ? SystemProxyHelper.activeServices() : proxyServicesTouched)
-        if let err = SystemProxyHelper.apply(enabled: enable, port: settings.listenPort, services: svcs, bypassDomains: effectiveBypassDomains) {
-            if !silent { showToast(err) }
-            return
-        }
-        systemProxyActive = enable
-        if enable {
-            proxyServicesTouched = svcs
-            if !silent { showToast("已開啟系統代理") }
-        } else {
-            proxyServicesTouched = []
-            if !silent { showToast("已關閉系統代理") }
+        let port = activeEnginePort
+        let bypass = effectiveBypassDomains
+        let existing = proxyServicesTouched
+        Task.detached(priority: .userInitiated) {
+            let svcs = enable ? SystemProxyHelper.activeServices() : (existing.isEmpty ? SystemProxyHelper.activeServices() : existing)
+            let err = SystemProxyHelper.apply(enabled: enable, port: port, services: svcs, bypassDomains: bypass)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let err {
+                    if !silent { self.showToast(err) }
+                    return
+                }
+                self.systemProxyActive = enable
+                self.proxyServicesTouched = enable ? svcs : []
+                if !silent { self.showToast(enable ? "已開啟系統代理" : "已關閉系統代理") }
+            }
         }
     }
 
     private func refreshSystemProxyBypassIfActive() {
         guard systemProxyActive else { return }
-        let svcs = proxyServicesTouched.isEmpty ? SystemProxyHelper.activeServices() : proxyServicesTouched
-        _ = SystemProxyHelper.apply(enabled: true, port: settings.listenPort, services: svcs, bypassDomains: effectiveBypassDomains)
+        let existing = proxyServicesTouched
+        let bypass = effectiveBypassDomains
+        Task.detached(priority: .utility) {
+            let svcs = existing.isEmpty ? SystemProxyHelper.activeServices() : existing
+            SystemProxyHelper.updateBypassDomainsOnly(services: svcs, bypassDomains: bypass)
+        }
     }
 
     // MARK: - Polling & Control API
 
     private func startPolling() {
         pollTimer?.invalidate()
-        pollTick = 0
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.pollOnce()
             }
         }
+        t.tolerance = 0.25
         RunLoop.main.add(t, forMode: .common)
         pollTimer = t
         Task {
@@ -529,9 +603,11 @@ final class VeilController: ObservableObject {
     }
 
     private func pollOnce() async {
-        pollTick += 1
+        guard !pollInFlight, process != nil else { return }
+        pollInFlight = true
+        defer { pollInFlight = false }
         await fetchStatus()
-        if activeTab == .connections || pollTick % 3 == 0 {
+        if activeTab == .connections && uiVisible {
             await fetchConnections()
         }
     }
@@ -550,77 +626,87 @@ final class VeilController: ObservableObject {
     }
 
     private func fetchStatus() async {
-        guard let req = apiRequest("/status?logs=1", timeout: 1.5) else { return }
+        let gen = sessionGen
+        let wantLogs = (activeTab == .logs)
+        guard let req = apiRequest(wantLogs ? "/status?logs=1" : "/status", timeout: 1.5) else { return }
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-            let st = try JSONDecoder().decode(EngineStatus.self, from: data)
-            status = st
+            let (data, resp) = try await loopbackSession.data(for: req)
+            guard sessionGen == gen, (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let st = try decoder.decode(EngineStatus.self, from: data)
+            if status != st { status = st }
             if st.ping_ms > 0 {
-                pingMs = st.ping_ms
-                if let sid = selectedProfile?.id { nodeDelays[sid] = st.ping_ms }
+                if pingMs != st.ping_ms { pingMs = st.ping_ms }
+                if let sid = selectedProfile?.id, nodeDelays[sid] != st.ping_ms {
+                    nodeDelays[sid] = st.ping_ms
+                }
             }
-            if let l = st.logs, !l.isEmpty { logs = l }
+            if wantLogs, let l = st.logs, !l.isEmpty, logs != l { logs = l }
 
-            rxHistory.append(st.rx_rate_bps)
-            if rxHistory.count > 28 { rxHistory.removeFirst(rxHistory.count - 28) }
-            txHistory.append(st.tx_rate_bps)
-            if txHistory.count > 28 { txHistory.removeFirst(txHistory.count - 28) }
-            connHistory.append(Double(max(0, st.active_conns)))
-            if connHistory.count > 12 { connHistory.removeFirst(connHistory.count - 12) }
+            appendCapped(&rxHistory, st.rx_rate_bps, limit: 28)
+            appendCapped(&connHistory, Double(max(0, st.active_conns)), limit: 12)
             if let mb = st.mem_bytes {
-                memHistory.append(Double(mb) / (1024 * 1024))
-                if memHistory.count > 20 { memHistory.removeFirst(memHistory.count - 20) }
+                appendCapped(&memHistory, Double(mb) / (1024 * 1024), limit: 20)
             }
 
             if phase == .starting {
                 phase = .running
                 onStateChange?(.running)
+                if !uiVisible {
+                    pollTimer?.invalidate()
+                    pollTimer = nil
+                }
             }
-        } catch {
-            // Engine still booting.
-        }
+        } catch {}
     }
 
     func fetchConnections() async {
+        let gen = sessionGen
         guard let req = apiRequest("/connections", timeout: 1.5) else { return }
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
-            let rep = try JSONDecoder().decode(ConnectionsReply.self, from: data)
-            connections = rep.items
+            let (data, resp) = try await loopbackSession.data(for: req)
+            guard sessionGen == gen, (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let rep = try decoder.decode(ConnectionsReply.self, from: data)
+            if connections != rep.items { connections = rep.items }
         } catch {}
     }
 
     func clearConnections() {
         connections = []
-        guard let req = apiRequest("/connections", method: "DELETE") else { return }
-        Task { _ = try? await URLSession.shared.data(for: req) }
+        if let req = apiRequest("/connections", method: "DELETE") {
+            Task { _ = try? await loopbackSession.data(for: req) }
+        }
         showToast("已清空連線記錄")
     }
 
     func clearLogs() {
         logs = []
-        guard let req = apiRequest("/logs", method: "DELETE") else { return }
-        Task { _ = try? await URLSession.shared.data(for: req) }
+        if let req = apiRequest("/logs", method: "DELETE") {
+            Task { _ = try? await loopbackSession.data(for: req) }
+        }
         showToast("已清空日誌")
     }
 
     func measurePing() {
         guard let req = apiRequest("/ping", method: "POST", timeout: 8.0), !pinging else { return }
+        let gen = sessionGen
+        let sid = selectedProfile?.id
         pinging = true
         Task {
             defer { pinging = false }
             do {
-                let (data, _) = try await URLSession.shared.data(for: req)
-                let rep = try JSONDecoder().decode(PingReply.self, from: data)
+                let (data, _) = try await loopbackSession.data(for: req)
+                guard sessionGen == gen else { return }
+                let rep = try decoder.decode(PingReply.self, from: data)
                 if rep.ok, let ms = rep.ping_ms {
                     pingMs = ms
-                    if let sid = selectedProfile?.id { nodeDelays[sid] = ms }
+                    if let sid, settings.profiles.contains(where: { $0.id == sid }) { nodeDelays[sid] = ms }
                 } else {
+                    if let sid, settings.profiles.contains(where: { $0.id == sid }) { nodeDelays[sid] = -1 }
                     showToast("測速失敗")
                 }
             } catch {
+                guard sessionGen == gen else { return }
+                if let sid, settings.profiles.contains(where: { $0.id == sid }) { nodeDelays[sid] = -1 }
                 showToast("測速逾時")
             }
         }
@@ -633,13 +719,12 @@ final class VeilController: ObservableObject {
             return
         }
         nodeDelays[prof.id] = 0
-        let host = prof.hostOnly
-        let port = prof.portOnly
-        let id = prof.id
-        Task.detached {
+        let host = prof.hostOnly, port = prof.portOnly, id = prof.id
+        pingQueue.async { [weak self] in
             let rtt = tcpPingHost(host, port: port)
-            await MainActor.run { [weak self] in
-                self?.nodeDelays[id] = rtt
+            Task { @MainActor [weak self] in
+                guard let self, self.settings.profiles.contains(where: { $0.id == id }) else { return }
+                self.nodeDelays[id] = rtt
             }
         }
     }
@@ -649,25 +734,28 @@ final class VeilController: ObservableObject {
         batchTesting = true
         let list = settings.profiles
         for p in list { nodeDelays[p.id] = 0 }
-        Task {
-            await withTaskGroup(of: (UUID, Int64).self) { group in
-                for p in list {
-                    let h = p.hostOnly
-                    let pt = p.portOnly
-                    let pid = p.id
-                    group.addTask {
-                        (pid, tcpPingHost(h, port: pt))
+        let sem = DispatchSemaphore(value: 6)
+        let grp = DispatchGroup()
+        for p in list {
+            let h = p.hostOnly, pt = p.portOnly, pid = p.id
+            grp.enter()
+            pingQueue.async { [weak self] in
+                sem.wait()
+                let rtt = tcpPingHost(h, port: pt)
+                sem.signal()
+                Task { @MainActor [weak self] in
+                    if let self, self.settings.profiles.contains(where: { $0.id == pid }) {
+                        self.nodeDelays[pid] = rtt
                     }
-                }
-                for await (pid, ms) in group {
-                    nodeDelays[pid] = ms
+                    grp.leave()
                 }
             }
-            if phase == .running {
-                measurePing()
-            }
-            batchTesting = false
-            showToast("已完成 \(list.count) 個節點測速")
+        }
+        grp.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            if self.phase == .running { self.measurePing() }
+            self.batchTesting = false
+            self.showToast("已完成 \(list.count) 個節點測速")
         }
     }
 
@@ -677,13 +765,15 @@ final class VeilController: ObservableObject {
             showToast("請先啟動連線再檢測出口 IP")
             return
         }
+        let gen = sessionGen
         checkingIP = true
         ipError = nil
         Task {
             defer { checkingIP = false }
             do {
-                let (data, _) = try await URLSession.shared.data(for: req)
-                let rep = try JSONDecoder().decode(IPCheckReply.self, from: data)
+                let (data, _) = try await loopbackSession.data(for: req)
+                guard sessionGen == gen else { return }
+                let rep = try decoder.decode(IPCheckReply.self, from: data)
                 if rep.ok {
                     ipInfo = rep
                     ipError = nil
@@ -691,7 +781,7 @@ final class VeilController: ObservableObject {
                     ipError = rep.error ?? "檢測失敗"
                 }
             } catch {
-                ipError = "檢測逾時"
+                if sessionGen == gen { ipError = "檢測逾時" }
             }
         }
     }
@@ -711,12 +801,8 @@ final class VeilController: ObservableObject {
         }
         Task {
             do {
-                let (_, resp) = try await URLSession.shared.data(for: req)
-                if (resp as? HTTPURLResponse)?.statusCode == 200 {
-                    showToast("已切換為\(label)")
-                } else {
-                    showToast("已保存，重連後生效")
-                }
+                let (_, resp) = try await loopbackSession.data(for: req)
+                showToast((resp as? HTTPURLResponse)?.statusCode == 200 ? "已切換為\(label)" : "已保存，重連後生效")
             } catch {
                 showToast("已保存，重連後生效")
             }
@@ -725,14 +811,14 @@ final class VeilController: ObservableObject {
 
     func pushRuleOptions(toastMsg: String? = nil) {
         saveSettings()
-        guard let body = try? JSONEncoder().encode(settings.ruleOptions),
+        guard let body = try? encoder.encode(settings.ruleOptions),
               let req = apiRequest("/rules", method: "POST", body: body) else {
             if let m = toastMsg { showToast(m) }
             return
         }
         Task {
             do {
-                let (_, resp) = try await URLSession.shared.data(for: req)
+                let (_, resp) = try await loopbackSession.data(for: req)
                 if (resp as? HTTPURLResponse)?.statusCode == 200 {
                     if let m = toastMsg { showToast(m) }
                 } else {
@@ -745,31 +831,37 @@ final class VeilController: ObservableObject {
     }
 
     func applyCustomRulesText() {
-        let lines = customRulesText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+        let lines = nonEmptyLines(customRulesText)
         settings.ruleOptions.custom_rules = lines
         pushRuleOptions(toastMsg: "已套用 \(lines.count) 行自訂規則")
     }
 
     func addQuickCustomRule() {
-        let dom = quickRuleDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        var dom = quickRuleDomain.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !dom.isEmpty else { return }
         let line: String
         if dom.contains(",") {
             line = dom
-        } else if dom.contains("/") {
-            line = "IP-CIDR,\(dom),\(quickRuleAction),no-resolve"
         } else {
-            line = "DOMAIN-SUFFIX,\(dom),\(quickRuleAction)"
+            if let range = dom.range(of: "://") {
+                dom = String(dom[range.upperBound...])
+            }
+            if let slash = dom.firstIndex(of: "/") {
+                let head = String(dom[..<slash])
+                let tail = String(dom[dom.index(after: slash)...])
+                if isValidIPAddress(head), let prefix = Int(tail), prefix >= 0 && prefix <= (head.contains(":") ? 128 : 32) {
+                    line = "\(head.contains(":") ? "IP-CIDR6" : "IP-CIDR"),\(head)/\(prefix),\(quickRuleAction),no-resolve"
+                } else {
+                    line = "DOMAIN-SUFFIX,\(head),\(quickRuleAction)"
+                }
+            } else if isValidIPAddress(dom) {
+                line = "\(dom.contains(":") ? "IP-CIDR6" : "IP-CIDR"),\(dom)/\(dom.contains(":") ? 128 : 32),\(quickRuleAction),no-resolve"
+            } else {
+                line = "DOMAIN-SUFFIX,\(dom),\(quickRuleAction)"
+            }
         }
-        if customRulesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            customRulesText = line
-        } else {
-            customRulesText += "\n" + line
-        }
+        customRulesText = customRulesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? line : (customRulesText + "\n" + line)
         quickRuleDomain = ""
         applyCustomRulesText()
     }
@@ -779,36 +871,23 @@ final class VeilController: ObservableObject {
         panel.title = "匯入 Clash / Bettbox 規則檔"
         panel.allowedContentTypes = [.plainText, .yaml, .json, .item]
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url,
-           let content = try? String(contentsOf: url, encoding: .utf8) {
-            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
-               let parsed = try? JSONDecoder().decode(RuleOptionsConfig.self, from: data) {
-                settings.ruleOptions = parsed
-                syncTextBuffersFromSettings()
-                pushRuleOptions(toastMsg: "已匯入 JSON 分流設定")
-                return
-            }
-            let lines = trimmed
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && !$0.hasPrefix("#") }
-            if customRulesText.isEmpty {
-                customRulesText = lines.joined(separator: "\n")
-            } else {
-                customRulesText += "\n" + lines.joined(separator: "\n")
-            }
-            applyCustomRulesText()
+        guard panel.runModal() == .OK, let url = panel.url,
+              let content = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+           let parsed = try? decoder.decode(RuleOptionsConfig.self, from: data) {
+            settings.ruleOptions = parsed
+            syncTextBuffersFromSettings()
+            pushRuleOptions(toastMsg: "已匯入 JSON 分流設定")
+            return
         }
+        let lines = nonEmptyLines(trimmed, dropComments: true)
+        customRulesText = customRulesText.isEmpty ? lines.joined(separator: "\n") : (customRulesText + "\n" + lines.joined(separator: "\n"))
+        applyCustomRulesText()
     }
 
     func applyBypassDomains() {
-        let lines = bypassDomainsText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let lines = nonEmptyLines(bypassDomainsText)
         settings.bypassDomains = lines
         saveSettings()
         refreshSystemProxyBypassIfActive()
@@ -836,31 +915,45 @@ final class VeilController: ObservableObject {
     func runRuleTest() {
         let q = ruleTestInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
-        if let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-           let req = apiRequest("/rules/test?target=\(encoded)&proto=\(ruleTestProto)") {
-            testingRule = true
-            Task {
-                defer { testingRule = false }
-                do {
-                    let (data, _) = try await URLSession.shared.data(for: req)
-                    ruleTestResult = try JSONDecoder().decode(RuleTestReply.self, from: data)
-                } catch {
-                    showToast("規則測試失敗")
+        if process != nil, statsPort > 0 {
+            var comps = URLComponents()
+            comps.scheme = "http"
+            comps.host = "127.0.0.1"
+            comps.port = statsPort
+            comps.path = "/rules/test"
+            comps.queryItems = [
+                URLQueryItem(name: "target", value: q),
+                URLQueryItem(name: "proto", value: ruleTestProto),
+            ]
+            if let url = comps.url {
+                var req = URLRequest(url: url, timeoutInterval: 2.0)
+                req.setValue("Bearer \(statsToken)", forHTTPHeaderField: "Authorization")
+                let gen = sessionGen
+                Task {
+                    do {
+                        let (data, _) = try await loopbackSession.data(for: req)
+                        guard sessionGen == gen else { return }
+                        ruleTestResult = try decoder.decode(RuleTestReply.self, from: data)
+                    } catch {
+                        showToast("規則測試失敗")
+                    }
                 }
+                return
             }
-            return
         }
         // Offline quick preview when engine is stopped
-        let host = q.lowercased().replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "").components(separatedBy: "/").first ?? q
+        var host = q.lowercased()
+        if let r = host.range(of: "://") { host = String(host[r.upperBound...]) }
+        host = host.components(separatedBy: CharacterSet(charactersIn: "/?#")).first ?? host
         let mode = settings.routeMode
         if mode == "direct" {
-            ruleTestResult = RuleTestReply(ok: true, mode: mode, target: host, proto: ruleTestProto, action: "direct", rule: "DIRECT", error: nil)
+            ruleTestResult = RuleTestReply(ok: true, mode: mode, target: host, action: "direct", rule: "DIRECT", error: nil)
         } else if mode == "global" {
-            ruleTestResult = RuleTestReply(ok: true, mode: mode, target: host, proto: ruleTestProto, action: "proxy", rule: "GLOBAL", error: nil)
+            ruleTestResult = RuleTestReply(ok: true, mode: mode, target: host, action: "proxy", rule: "GLOBAL", error: nil)
         } else if host.hasSuffix(".cn") && !host.contains("google") {
-            ruleTestResult = RuleTestReply(ok: true, mode: mode, target: host, proto: ruleTestProto, action: "direct", rule: "CN-TLD (離線預覽)", error: nil)
+            ruleTestResult = RuleTestReply(ok: true, mode: mode, target: host, action: "direct", rule: "CN-TLD (離線預覽)", error: nil)
         } else {
-            ruleTestResult = RuleTestReply(ok: true, mode: mode, target: host, proto: ruleTestProto, action: "proxy", rule: "連線後可精準測試 APNIC 表", error: nil)
+            ruleTestResult = RuleTestReply(ok: true, mode: mode, target: host, action: "proxy", rule: "連線後可精準測試 APNIC 表", error: nil)
         }
     }
 
@@ -868,47 +961,40 @@ final class VeilController: ObservableObject {
 
     func copyTerminalEnv() {
         let p = settings.listenPort
-        let cmd = "export https_proxy=http://127.0.0.1:\(p) http_proxy=http://127.0.0.1:\(p) all_proxy=socks5h://127.0.0.1:\(p)"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(cmd, forType: .string)
-        showToast("已複製終端機代理指令")
+        copy("export https_proxy=http://127.0.0.1:\(p) http_proxy=http://127.0.0.1:\(p) all_proxy=socks5h://127.0.0.1:\(p)",
+             toast: "已複製終端機代理指令")
     }
 
     func copyEndpoint() {
-        let host = settings.allowLAN ? lanIPDisplay : "127.0.0.1"
-        let ep = "socks5://\(host):\(settings.listenPort)"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(ep, forType: .string)
-        showToast("已複製 \(ep)")
+        let ep = "socks5://\(settings.allowLAN ? lanIPDisplay : "127.0.0.1"):\(settings.listenPort)"
+        copy(ep, toast: "已複製 \(ep)")
     }
 
     func copyLANIP() {
         let ep = "\(lanIPDisplay):\(settings.listenPort)"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(ep, forType: .string)
-        showToast("已複製內網端點 \(ep)")
+        copy(ep, toast: "已複製內網端點 \(ep)")
     }
 
     func copyBettboxYAML() {
-        let name = selectedProfile?.name ?? "Veil22"
+        let raw = selectedProfile?.name ?? "Veil22"
+        let safe = raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
         let yaml = """
         proxies:
-          - name: "\(name) (Veil22)"
+          - name: "\(safe) (Veil22)"
             type: socks5
             server: 127.0.0.1
             port: \(settings.listenPort)
             udp: true
         """
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(yaml, forType: .string)
-        showToast("已複製 Bettbox / Clash 本地節點 YAML")
+        copy(yaml, toast: "已複製 Bettbox / Clash 本地節點 YAML")
     }
 
     func copyLogs() {
-        let text = filteredLogs.suffix(80).joined(separator: "\n")
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        showToast("已複製日誌")
+        copy(filteredLogs.suffix(80).joined(separator: "\n"), toast: "已複製日誌")
     }
 
     func exportBackupJSON() {
@@ -916,13 +1002,13 @@ final class VeilController: ObservableObject {
         panel.title = "匯出 Veil22 配置備份"
         panel.nameFieldStringValue = "veil22-backup.json"
         panel.allowedContentTypes = [.json]
-        if panel.runModal() == .OK, let url = panel.url {
-            let enc = JSONEncoder()
-            enc.outputFormatting = [.prettyPrinted]
-            if let data = try? enc.encode(settings) {
-                try? data.write(to: url, options: .atomic)
-                showToast("已匯出配置備份")
-            }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try prettyEncoder.encode(settings)
+            try writePrivateAtomically(data, to: url)
+            showToast("已匯出配置備份")
+        } catch {
+            showToast("匯出失敗：\(error.localizedDescription)")
         }
     }
 
@@ -931,13 +1017,15 @@ final class VeilController: ObservableObject {
         panel.title = "還原 Veil22 配置備份"
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url,
-           let data = try? Data(contentsOf: url),
-           let decoded = try? JSONDecoder().decode(StoredSettings.self, from: data) {
-            settings = decoded
-            syncTextBuffersFromSettings()
-            pushRuleOptions(toastMsg: "已還原配置（\(decoded.profiles.count) 個節點）")
-            onThemeChange?(settings.themeMode)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? decoder.decode(StoredSettings.self, from: data) else {
+            showToast("還原失敗：JSON 格式錯誤")
+            return
         }
+        settings = decoded
+        syncTextBuffersFromSettings()
+        pushRuleOptions(toastMsg: "已還原配置（\(decoded.profiles.count) 個節點）")
+        onThemeChange?(settings.themeMode)
     }
 }

@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -98,6 +97,10 @@ func (c *DirectClientConfig) defaults() {
 // AcceptDirect handles a direct-aead connection using SS-2022 §3.1.4 single-read
 // semantics and uniform close strategy to eliminate byte-consumption RST oracles.
 func AcceptDirect(conn net.Conn, cfg *DirectServerConfig) (*RecordConn, *HandshakeResult, error) {
+	if cfg == nil || cfg.PrivateKey == nil {
+		_ = conn.Close()
+		return nil, nil, errors.New("missing server private key")
+	}
 	cfg.defaults()
 	_ = conn.SetDeadline(time.Now().Add(cfg.HandshakeTimeout))
 
@@ -145,19 +148,14 @@ func AcceptDirect(conn net.Conn, cfg *DirectServerConfig) (*RecordConn, *Handsha
 	flags := fixedPT[2]
 	var uid [vcrypto.UserIDSize]byte
 	copy(uid[:], fixedPT[3:9])
-	tsSec := int64(uint64(fixedPT[9])<<40 | uint64(fixedPT[10])<<32 | uint64(fixedPT[11])<<24 |
-		uint64(fixedPT[12])<<16 | uint64(fixedPT[13])<<8 | uint64(fixedPT[14]))
+	tsSec := getUint48BE(fixedPT[9:15])
 	varLen := int(binary.BigEndian.Uint16(fixedPT[15:17]))
 
 	if ver != ProtocolVersion || cipherID.KeySize() == 0 || varLen < 16+2+16+2 || varLen > MaxRecordPlaintext {
 		return reject(ErrDirectAuthFailed)
 	}
 	now := cfg.Now()
-	diff := now.Unix() - tsSec
-	if diff < 0 {
-		diff = -diff
-	}
-	if time.Duration(diff)*time.Second > cfg.MaxTimeDiff {
+	if !timestampWithinWindow(now.Unix(), tsSec, cfg.MaxTimeDiff) {
 		return reject(ErrDirectAuthFailed)
 	}
 	user, exists := cfg.Users[uid]
@@ -215,41 +213,13 @@ func AcceptDirect(conn net.Conn, cfg *DirectServerConfig) (*RecordConn, *Handsha
 		return reject(ErrDirectAuthFailed)
 	}
 
-	sEphPriv, err := vcrypto.GenerateX25519()
-	if err != nil {
-		return reject(err)
-	}
-	ephSS, err := sEphPriv.ECDH(cEphPub)
+	ssPlain, ephSS, pqSS, pqEnabled, err := buildServerSwitchResp(
+		cEphPub, flags&switchFlagPQ != 0, mlkemEK, padDigest, cfg.PaddingScheme, 512)
 	if err != nil {
 		return reject(err)
 	}
 	defer vcrypto.Zeroize(ephSS)
-
-	var (
-		sFlags      byte
-		pqSS, pqCT  []byte
-		pqEnabled   bool
-		schemeBytes []byte
-	)
-	if flags&switchFlagPQ != 0 && len(mlkemEK) == vcrypto.MLKEM768EK {
-		pqSS, pqCT, err = vcrypto.EncapsulateMLKEM768(mlkemEK)
-		if err != nil {
-			return reject(err)
-		}
-		defer vcrypto.Zeroize(pqSS)
-		sFlags |= switchFlagPQ
-		pqEnabled = true
-	}
-	if cfg.PaddingScheme != nil && padDigest != cfg.PaddingScheme.Digest {
-		schemeBytes = []byte(cfg.PaddingScheme.Raw)
-		sFlags |= switchFlagPaddingUpdate
-	}
-
-	sPadLen := cfg.PaddingScheme.SwitchPaddingLen()
-	if sPadLen > 512 {
-		sPadLen = 512
-	}
-	ssPlain := encodeServerSwitch(sFlags, sEphPriv.PublicKey().Bytes(), pqCT, schemeBytes, sPadLen)
+	defer vcrypto.Zeroize(pqSS)
 	reqHash := vcrypto.Sum256(buf[:totalNeed])
 	respKey := vcrypto.DeriveKey(vcrypto.CtxDirectInitS2C, authKey, reqHash[:])
 	defer vcrypto.Zeroize(respKey)
@@ -295,6 +265,9 @@ func AcceptDirect(conn net.Conn, cfg *DirectServerConfig) (*RecordConn, *Handsha
 
 // DialDirect opens a direct-aead connection (buffered into a single initial write per SIP022 §3.1.4).
 func DialDirect(ctx context.Context, cfg *DirectClientConfig) (*RecordConn, *HandshakeResult, error) {
+	if cfg == nil || cfg.ServerPublicKey == nil {
+		return nil, nil, errors.New("missing server public key")
+	}
 	cfg.defaults()
 	conn, err := cfg.DialContext(ctx, "tcp", cfg.ServerAddr)
 	if err != nil {
@@ -373,13 +346,7 @@ func DialDirect(ctx context.Context, cfg *DirectClientConfig) (*RecordConn, *Han
 	fixedPT[2] = flags
 	uid := vcrypto.UserID(cfg.UserPSK[:])
 	copy(fixedPT[3:9], uid[:])
-	u := uint64(cfg.Now().Unix())
-	fixedPT[9] = byte(u >> 40)
-	fixedPT[10] = byte(u >> 32)
-	fixedPT[11] = byte(u >> 24)
-	fixedPT[12] = byte(u >> 16)
-	fixedPT[13] = byte(u >> 8)
-	fixedPT[14] = byte(u)
+	putUint48BE(fixedPT[9:15], cfg.Now().Unix())
 	binary.BigEndian.PutUint16(fixedPT[15:17], uint16(len(varPT)))
 
 	// Single buffered Write (SIP022 §3.1.4).
@@ -428,49 +395,13 @@ func DialDirect(ctx context.Context, cfg *DirectClientConfig) (*RecordConn, *Han
 		_ = conn.Close()
 		return nil, nil, ErrDirectAuthFailed
 	}
-	ss, err := decodeServerSwitch(ssPlain)
-	vcrypto.Zeroize(ssPlain)
-	if err != nil || ss.ver != ProtocolVersion {
-		_ = conn.Close()
-		return nil, nil, ErrBadSwitch
-	}
-
-	sEphPub, err := vcrypto.ParseX25519Public(ss.sEphPub)
-	if err != nil {
-		_ = conn.Close()
-		return nil, nil, err
-	}
-	ephSS, err := cEphPriv.ECDH(sEphPub)
+	ephSS, pqSS, pqEnabled, updatedScheme, err := finishClientSwitch(ssPlain, cEphPriv, cfg.EnablePQ, mlkemDK)
 	if err != nil {
 		_ = conn.Close()
 		return nil, nil, err
 	}
 	defer vcrypto.Zeroize(ephSS)
-
-	var (
-		pqSS      []byte
-		pqEnabled bool
-	)
-	if cfg.EnablePQ {
-		if ss.flags&switchFlagPQ == 0 || len(ss.mlkemCT) != vcrypto.MLKEM768CT {
-			_ = conn.Close()
-			return nil, nil, fmt.Errorf("%w: missing ML-KEM-768 ciphertext", ErrBadSwitch)
-		}
-		pqSS, err = mlkemDK.Decapsulate(ss.mlkemCT)
-		if err != nil {
-			_ = conn.Close()
-			return nil, nil, err
-		}
-		defer vcrypto.Zeroize(pqSS)
-		pqEnabled = true
-	}
-
-	var updatedScheme *padding.Scheme
-	if ss.flags&switchFlagPaddingUpdate != 0 && len(ss.schemeBytes) > 0 {
-		if parsed, perr := padding.Parse(string(ss.schemeBytes)); perr == nil {
-			updatedScheme = parsed
-		}
-	}
+	defer vcrypto.Zeroize(pqSS)
 
 	keys, err := vcrypto.DeriveSessionKeys(cfg.CipherID, ephSS, pqSS, staticECDH, cfg.UserPSK[:], salt[:], reqHash[:])
 	if err != nil {

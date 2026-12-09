@@ -7,9 +7,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"net"
 	"net/netip"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,32 +73,100 @@ type v6Range struct {
 	end   uint64 // top 64 bits (inclusive)
 }
 
+type rangeSpan struct {
+	lo uint16
+	hi uint16
+}
+
+const (
+	domBitAdBlock uint8 = 1 << iota
+	domBitForceProxy
+	domBitLocal
+	domBitAppleCN
+	domBitMicrosoftCN
+	domBitGamesCN
+	domBitSynology
+	domBitCN
+)
+
 var (
-	tablesOnce sync.Once
-	cnV4       []v4Range
-	cnV6       []v6Range
+	tablesOnce     sync.Once
+	cnV4           []v4Range
+	cnV4Octet      [256]rangeSpan
+	cnV6           []v6Range
+	builtinDomains map[string]uint8
 )
 
 func loadTables() {
 	tablesOnce.Do(func() {
 		cnV4 = decodeV4(cnIPv4GZ)
+		buildV4OctetIndex()
 		cnV6 = decodeV6(cnIPv6GZ)
+		builtinDomains = buildUnifiedDomainMap()
 	})
 }
 
-func decodeV4(gz []byte) []v4Range {
+func buildV4OctetIndex() {
+	for i := range cnV4Octet {
+		cnV4Octet[i] = rangeSpan{lo: uint16(len(cnV4)), hi: 0}
+	}
+	for idx, r := range cnV4 {
+		oStart := r.start >> 24
+		oEnd := r.end >> 24
+		uIdx := uint16(idx)
+		for o := oStart; o <= oEnd; o++ {
+			if uIdx < cnV4Octet[o].lo {
+				cnV4Octet[o].lo = uIdx
+			}
+			if uIdx+1 > cnV4Octet[o].hi {
+				cnV4Octet[o].hi = uIdx + 1
+			}
+		}
+	}
+}
+
+func buildUnifiedDomainMap() map[string]uint8 {
+	total := len(adBlockDomains) + len(forceProxyDomains) + len(localDomainSuffixes) +
+		len(appleCNDomains) + len(microsoftCNDomains) + len(gamesCNDomains) +
+		len(synologyDomains) + len(cnDomainSuffixes)
+	m := make(map[string]uint8, total)
+	add := func(set map[string]struct{}, bit uint8) {
+		for k := range set {
+			m[k] |= bit
+		}
+	}
+	add(adBlockDomains, domBitAdBlock)
+	add(forceProxyDomains, domBitForceProxy)
+	add(localDomainSuffixes, domBitLocal)
+	add(appleCNDomains, domBitAppleCN)
+	add(microsoftCNDomains, domBitMicrosoftCN)
+	add(gamesCNDomains, domBitGamesCN)
+	add(synologyDomains, domBitSynology)
+	add(cnDomainSuffixes, domBitCN)
+	return m
+}
+
+func gunzipVarintReader(gz []byte) (*bytes.Reader, uint64, bool) {
 	zr, err := gzip.NewReader(bytes.NewReader(gz))
 	if err != nil {
-		return nil
+		return nil, 0, false
 	}
 	defer zr.Close()
 	raw, err := io.ReadAll(zr)
 	if err != nil {
-		return nil
+		return nil, 0, false
 	}
 	r := bytes.NewReader(raw)
 	cnt, err := binary.ReadUvarint(r)
 	if err != nil || cnt == 0 || cnt > 1_000_000 {
+		return nil, 0, false
+	}
+	return r, cnt, true
+}
+
+func decodeV4(gz []byte) []v4Range {
+	r, cnt, ok := gunzipVarintReader(gz)
+	if !ok {
 		return nil
 	}
 	out := make([]v4Range, 0, cnt)
@@ -109,6 +178,9 @@ func decodeV4(gz []byte) []v4Range {
 		}
 		span, err := binary.ReadUvarint(r)
 		if err != nil {
+			break
+		}
+		if delta > 0xffffffff || span > 0xffffffff || prev+delta > 0xffffffff {
 			break
 		}
 		s := prev + delta
@@ -123,18 +195,8 @@ func decodeV4(gz []byte) []v4Range {
 }
 
 func decodeV6(gz []byte) []v6Range {
-	zr, err := gzip.NewReader(bytes.NewReader(gz))
-	if err != nil {
-		return nil
-	}
-	defer zr.Close()
-	raw, err := io.ReadAll(zr)
-	if err != nil {
-		return nil
-	}
-	r := bytes.NewReader(raw)
-	cnt, err := binary.ReadUvarint(r)
-	if err != nil || cnt == 0 || cnt > 1_000_000 {
+	r, cnt, ok := gunzipVarintReader(gz)
+	if !ok {
 		return nil
 	}
 	out := make([]v6Range, 0, cnt)
@@ -148,9 +210,18 @@ func decodeV6(gz []byte) []v6Range {
 		if err != nil {
 			break
 		}
+		if math.MaxUint64-prev < delta {
+			break
+		}
 		s := prev + delta
+		if math.MaxUint64-s < span {
+			break
+		}
 		e := s + span
 		out = append(out, v6Range{start: s, end: e})
+		if e == math.MaxUint64 {
+			break
+		}
 		prev = e + 1
 	}
 	return out
@@ -167,38 +238,38 @@ func DomainStats() int {
 	return len(cnDomainSuffixes) + len(appleCNDomains) + len(microsoftCNDomains) + len(gamesCNDomains) + len(synologyDomains)
 }
 
-var privatePrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),  // CGNAT
-	netip.MustParsePrefix("127.0.0.0/8"),    // loopback
-	netip.MustParsePrefix("169.254.0.0/16"), // link-local
-	netip.MustParsePrefix("172.16.0.0/12"),  // RFC 1918
-	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
-	netip.MustParsePrefix("192.0.2.0/24"),   // TEST-NET-1
-	netip.MustParsePrefix("192.168.0.0/16"), // RFC 1918
-	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking / fake-ip
-	netip.MustParsePrefix("224.0.0.0/4"),    // multicast
-	netip.MustParsePrefix("240.0.0.0/4"),    // reserved / broadcast
-	netip.MustParsePrefix("::/128"),
-	netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("fc00::/7"),  // ULA
-	netip.MustParsePrefix("fe80::/10"), // link-local
-	netip.MustParsePrefix("ff00::/8"),  // multicast
-}
-
-// IsPrivateIP returns true for LAN, loopback, link-local, CGNAT, multicast, or bogon IPs.
+// IsPrivateIP returns true for LAN, loopback, link-local, CGNAT, multicast, or bogon IPs
+// using direct bitmask checks (zero slice scan).
 func IsPrivateIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if !ip.IsValid() {
 		return false
 	}
-	for _, p := range privatePrefixes {
-		if p.Contains(ip) {
+	if ip.Is4() {
+		b := ip.As4()
+		switch b[0] {
+		case 0, 10, 127:
 			return true
+		case 100:
+			return b[1]&0xC0 == 64 // 100.64.0.0/10
+		case 169:
+			return b[1] == 254 // 169.254.0.0/16
+		case 172:
+			return b[1]&0xF0 == 16 // 172.16.0.0/12
+		case 192:
+			return b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2)) // 192.168/16, 192.0.0/24, 192.0.2/24
+		case 198:
+			return b[1]&0xFE == 18 // 198.18.0.0/15
+		default:
+			return b[0] >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
 		}
 	}
-	return false
+	b := ip.As16()
+	if b[0] == 0xff || b[0]&0xfe == 0xfc || (b[0] == 0xfe && b[1]&0xc0 == 0x80) {
+		return true // ff00::/8, fc00::/7, fe80::/10
+	}
+	// ::/128 and ::1/128
+	return b[0]|b[1]|b[2]|b[3]|b[4]|b[5]|b[6]|b[7]|b[8]|b[9]|b[10]|b[11]|b[12]|b[13]|b[14] == 0 && b[15] <= 1
 }
 
 // IsChinaIP returns true if ip belongs to APNIC's Mainland China allocation tables.
@@ -210,14 +281,34 @@ func IsChinaIP(ip netip.Addr) bool {
 	}
 	if ip.Is4() {
 		b := ip.As4()
+		sp := cnV4Octet[b[0]]
+		lo, hi := int(sp.lo), int(sp.hi)
+		if lo >= hi {
+			return false
+		}
 		v := binary.BigEndian.Uint32(b[:])
-		i := sort.Search(len(cnV4), func(k int) bool { return cnV4[k].end >= v })
-		return i < len(cnV4) && cnV4[i].start <= v
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if cnV4[mid].end < v {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo < int(sp.hi) && cnV4[lo].start <= v
 	}
 	b := ip.As16()
-	hi := binary.BigEndian.Uint64(b[:8])
-	i := sort.Search(len(cnV6), func(k int) bool { return cnV6[k].end >= hi })
-	return i < len(cnV6) && cnV6[i].start <= hi
+	v := binary.BigEndian.Uint64(b[:8])
+	lo, hi := 0, len(cnV6)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if cnV6[mid].end < v {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(cnV6) && cnV6[lo].start <= v
 }
 
 // DefaultDirectDNS lists low-latency Mainland China resolvers for Split-DNS of CN domains.
@@ -249,6 +340,185 @@ type ConnRecord struct {
 	Rule    string `json:"rule"`
 }
 
+type rawConnRecord struct {
+	id      uint64
+	unixSec int64
+	network string
+	target  string
+	action  Action
+	rule    string
+}
+
+// customIndex pre-indexes compiled custom rules for O(1) lookup while preserving
+// exact first-match rule precedence via minimum rule index.
+type customIndex struct {
+	rules     []customRule
+	domainIdx map[string]int
+	suffixIdx map[string]int
+	portIdx   map[uint16]int
+	keywords  []int
+	v4MaskBit uint64
+	v4Maps    [33]map[uint32]int
+	v6Lens    []uint8
+	v6Maps    map[uint8]map[netip.Prefix]int
+}
+
+func buildCustomIndex(rules []customRule) *customIndex {
+	if len(rules) == 0 {
+		return nil
+	}
+	ix := &customIndex{rules: rules}
+	var v6Seen [129]bool
+	for i, r := range rules {
+		switch r.kind {
+		case ruleDomain:
+			if ix.domainIdx == nil {
+				ix.domainIdx = make(map[string]int)
+			}
+			if _, exists := ix.domainIdx[r.value]; !exists {
+				ix.domainIdx[r.value] = i
+			}
+		case ruleDomainSuffix:
+			if ix.suffixIdx == nil {
+				ix.suffixIdx = make(map[string]int)
+			}
+			if _, exists := ix.suffixIdx[r.value]; !exists {
+				ix.suffixIdx[r.value] = i
+			}
+		case ruleDomainKeyword:
+			ix.keywords = append(ix.keywords, i)
+		case ruleDstPort:
+			if ix.portIdx == nil {
+				ix.portIdx = make(map[uint16]int)
+			}
+			if _, exists := ix.portIdx[r.port]; !exists {
+				ix.portIdx[r.port] = i
+			}
+		case ruleIPCIDR:
+			a := r.prefix.Addr()
+			bl := r.prefix.Bits()
+			if a.Is4() {
+				b4 := a.As4()
+				key := binary.BigEndian.Uint32(b4[:]) & v4BitMask(bl)
+				if ix.v4Maps[bl] == nil {
+					ix.v4Maps[bl] = make(map[uint32]int)
+					ix.v4MaskBit |= uint64(1) << uint(bl)
+				}
+				if _, exists := ix.v4Maps[bl][key]; !exists {
+					ix.v4Maps[bl][key] = i
+				}
+			} else if a.Is6() {
+				u := uint8(bl)
+				if ix.v6Maps == nil {
+					ix.v6Maps = make(map[uint8]map[netip.Prefix]int)
+				}
+				if ix.v6Maps[u] == nil {
+					ix.v6Maps[u] = make(map[netip.Prefix]int)
+				}
+				if !v6Seen[bl] {
+					v6Seen[bl] = true
+					ix.v6Lens = append(ix.v6Lens, u)
+				}
+				if _, exists := ix.v6Maps[u][r.prefix]; !exists {
+					ix.v6Maps[u][r.prefix] = i
+				}
+			}
+		}
+	}
+	return ix
+}
+
+func v4BitMask(bits int) uint32 {
+	if bits <= 0 {
+		return 0
+	}
+	if bits >= 32 {
+		return 0xffffffff
+	}
+	return ^uint32(0) << uint(32-bits)
+}
+
+func (ix *customIndex) matchDomain(host string, port uint16) (Decision, bool) {
+	if ix == nil {
+		return Decision{}, false
+	}
+	best := len(ix.rules)
+	if port > 0 && ix.portIdx != nil {
+		if i, ok := ix.portIdx[port]; ok && i < best {
+			best = i
+		}
+	}
+	if ix.domainIdx != nil {
+		if i, ok := ix.domainIdx[host]; ok && i < best {
+			best = i
+		}
+	}
+	if ix.suffixIdx != nil {
+		cur := host
+		for {
+			if i, ok := ix.suffixIdx[cur]; ok && i < best {
+				best = i
+			}
+			dot := strings.IndexByte(cur, '.')
+			if dot < 0 || dot+1 >= len(cur) {
+				break
+			}
+			cur = cur[dot+1:]
+		}
+	}
+	for _, i := range ix.keywords {
+		if i >= best {
+			break
+		}
+		if strings.Contains(host, ix.rules[i].value) {
+			best = i
+			break
+		}
+	}
+	if best < len(ix.rules) {
+		r := ix.rules[best]
+		return makeDecision(r.action, r.tag), true
+	}
+	return Decision{}, false
+}
+
+func (ix *customIndex) matchIP(ip netip.Addr, port uint16) (Decision, bool) {
+	if ix == nil {
+		return Decision{}, false
+	}
+	best := len(ix.rules)
+	if port > 0 && ix.portIdx != nil {
+		if i, ok := ix.portIdx[port]; ok && i < best {
+			best = i
+		}
+	}
+	if ip.Is4() {
+		if mb := ix.v4MaskBit; mb != 0 {
+			b4 := ip.As4()
+			v := binary.BigEndian.Uint32(b4[:])
+			for mb != 0 {
+				bl := bits.TrailingZeros64(mb)
+				mb &= mb - 1
+				if i, ok := ix.v4Maps[bl][v&v4BitMask(bl)]; ok && i < best {
+					best = i
+				}
+			}
+		}
+	} else if len(ix.v6Lens) > 0 {
+		for _, bl := range ix.v6Lens {
+			pfx := netip.PrefixFrom(ip, int(bl)).Masked()
+			if i, ok := ix.v6Maps[bl][pfx]; ok && i < best {
+				best = i
+			}
+		}
+	}
+	if best < len(ix.rules) {
+		r := ix.rules[best]
+		return makeDecision(r.action, r.tag), true
+	}
+	return Decision{}, false
+}
+
 // Router makes thread-safe direct/proxy/reject routing decisions with live mode & rule hot-reload.
 type Router struct {
 	mode         atomic.Int32
@@ -260,16 +530,19 @@ type Router struct {
 	udpConns     atomic.Uint64
 	nextRecID    atomic.Uint64
 
-	optMu       sync.RWMutex
-	opts        Options
-	customRules []customRule
-	directDNS   []string
+	optMu     sync.RWMutex
+	opts      Options
+	customIdx *customIndex
+	directDNS []string
 
+	cacheCount  atomic.Int32
 	cacheMu     sync.RWMutex
-	directIPExp map[netip.Addr]time.Time
+	directIPExp map[netip.Addr]int64 // unix nano expiry
 
-	recMu   sync.Mutex
-	records []ConnRecord
+	recMu    sync.Mutex
+	recRing  [maxRecentRecords]rawConnRecord
+	recHead  int // next write slot
+	recCount int
 }
 
 // New constructs a Router initialized to initialMode with optional local DNS servers
@@ -283,8 +556,7 @@ func NewWithOptions(initialMode Mode, bootstrapDNS []string, opts Options) *Rout
 	loadTables()
 	r := &Router{
 		bootstrapDNS: append([]string(nil), bootstrapDNS...),
-		directIPExp:  make(map[netip.Addr]time.Time, 128),
-		records:      make([]ConnRecord, 0, maxRecentRecords),
+		directIPExp:  make(map[netip.Addr]int64, 128),
 	}
 	r.mode.Store(int32(initialMode))
 	r.SetOptions(opts)
@@ -301,7 +573,7 @@ func buildDirectDNSList(userDNS, bootstrapDNS []string) []string {
 		}
 		h, p, err := net.SplitHostPort(raw)
 		if err != nil {
-			h = raw
+			h = strings.TrimSuffix(strings.TrimPrefix(raw, "["), "]")
 			p = "53"
 		}
 		if h == "" {
@@ -343,12 +615,12 @@ func (r *Router) SetOptions(opts Options) {
 	if opts.DirectDNS != nil {
 		copied.DirectDNS = append([]string(nil), opts.DirectDNS...)
 	}
-	parsed := ParseCustomRules(copied.CustomRules)
+	idx := buildCustomIndex(ParseCustomRules(copied.CustomRules))
 	dnsList := buildDirectDNSList(copied.DirectDNS, r.bootstrapDNS)
 
 	r.optMu.Lock()
 	r.opts = copied
-	r.customRules = parsed
+	r.customIdx = idx
 	r.directDNS = dnsList
 	r.optMu.Unlock()
 }
@@ -376,7 +648,10 @@ func (r *Router) CustomRuleCount() int {
 		return 0
 	}
 	r.optMu.RLock()
-	n := len(r.customRules)
+	var n int
+	if r.customIdx != nil {
+		n = len(r.customIdx.rules)
+	}
 	r.optMu.RUnlock()
 	return n
 }
@@ -408,24 +683,6 @@ func (r *Router) DirectDNSServers() []string {
 	return list
 }
 
-func (r *Router) RecordDirect() {
-	if r != nil {
-		r.directConns.Add(1)
-	}
-}
-
-func (r *Router) RecordProxy() {
-	if r != nil {
-		r.proxyConns.Add(1)
-	}
-}
-
-func (r *Router) RecordReject() {
-	if r != nil {
-		r.rejectConns.Add(1)
-	}
-}
-
 // RecordEvent increments decision + protocol counters and appends a sanitized entry to the recent ring.
 func (r *Router) RecordEvent(network, target string, d Decision) {
 	if r == nil {
@@ -445,20 +702,19 @@ func (r *Router) RecordEvent(network, target string, d Decision) {
 	case "udp", "dns":
 		r.udpConns.Add(1)
 	}
-	rec := ConnRecord{
-		ID:      r.nextRecID.Add(1),
-		Time:    time.Now().Format("15:04:05"),
-		Network: network,
-		Target:  target,
-		Action:  d.Action.String(),
-		Rule:    d.Rule,
+	rec := rawConnRecord{
+		id:      r.nextRecID.Add(1),
+		unixSec: time.Now().Unix(),
+		network: network,
+		target:  target,
+		action:  d.Action,
+		rule:    d.Rule,
 	}
 	r.recMu.Lock()
-	if len(r.records) >= maxRecentRecords {
-		copy(r.records, r.records[1:])
-		r.records[len(r.records)-1] = rec
-	} else {
-		r.records = append(r.records, rec)
+	r.recRing[r.recHead] = rec
+	r.recHead = (r.recHead + 1) % maxRecentRecords
+	if r.recCount < maxRecentRecords {
+		r.recCount++
 	}
 	r.recMu.Unlock()
 }
@@ -469,12 +725,27 @@ func (r *Router) RecentConnections() []ConnRecord {
 		return nil
 	}
 	r.recMu.Lock()
-	n := len(r.records)
-	out := make([]ConnRecord, n)
+	n := r.recCount
+	head := r.recHead
+	var snap [maxRecentRecords]rawConnRecord
 	for i := 0; i < n; i++ {
-		out[i] = r.records[n-1-i]
+		idx := (head - 1 - i + maxRecentRecords) % maxRecentRecords
+		snap[i] = r.recRing[idx]
 	}
 	r.recMu.Unlock()
+
+	out := make([]ConnRecord, n)
+	for i := 0; i < n; i++ {
+		s := snap[i]
+		out[i] = ConnRecord{
+			ID:      s.id,
+			Time:    time.Unix(s.unixSec, 0).Format("15:04:05"),
+			Network: s.network,
+			Target:  s.target,
+			Action:  s.action.String(),
+			Rule:    s.rule,
+		}
+	}
 	return out
 }
 
@@ -484,15 +755,10 @@ func (r *Router) ClearConnections() {
 		return
 	}
 	r.recMu.Lock()
-	r.records = r.records[:0]
+	clear(r.recRing[:])
+	r.recHead = 0
+	r.recCount = 0
 	r.recMu.Unlock()
-}
-
-func (r *Router) Counts() (direct, proxy uint64) {
-	if r == nil {
-		return 0, 0
-	}
-	return r.directConns.Load(), r.proxyConns.Load()
 }
 
 // CountsDetailed returns direct, proxy, reject, tcp, and udp decision counters.
@@ -509,12 +775,12 @@ func (r *Router) CacheDirectIPs(ips []netip.Addr) {
 	if r == nil || len(ips) == 0 {
 		return
 	}
-	now := time.Now()
-	exp := now.Add(directCacheTTL)
+	nowNano := time.Now().UnixNano()
+	exp := nowNano + directCacheTTL.Nanoseconds()
 	r.cacheMu.Lock()
 	if len(r.directIPExp) >= directCacheMax {
 		for k, t := range r.directIPExp {
-			if now.After(t) {
+			if nowNano >= t {
 				delete(r.directIPExp, k)
 			}
 		}
@@ -528,17 +794,21 @@ func (r *Router) CacheDirectIPs(ips []netip.Addr) {
 			r.directIPExp[ip] = exp
 		}
 	}
+	r.cacheCount.Store(int32(len(r.directIPExp)))
 	r.cacheMu.Unlock()
 }
 
 func (r *Router) isCachedDirectIP(ip netip.Addr) bool {
+	if r.cacheCount.Load() == 0 {
+		return false
+	}
 	r.cacheMu.RLock()
 	exp, ok := r.directIPExp[ip]
 	r.cacheMu.RUnlock()
 	if !ok {
 		return false
 	}
-	return time.Now().Before(exp)
+	return time.Now().UnixNano() < exp
 }
 
 // Decide evaluates the full routing verdict for target and network ("tcp" | "udp").
@@ -553,20 +823,15 @@ func (r *Router) Decide(network string, target addr.Addr) Decision {
 
 	r.optMu.RLock()
 	opts := r.opts
-	custom := r.customRules
+	custom := r.customIdx
 	r.optMu.RUnlock()
 
 	if opts.BlockQUIC && network == "udp" && target.Port == 443 {
 		return makeDecision(ActionReject, "QUIC-BLOCK")
 	}
-
 	if mode == ModeGlobal {
-		// In global mode, still honor explicit custom REJECT rules or adblock if configured?
-		// Keep pure Bettbox/Clash Global semantics: proxy everything except optional QUIC drop.
 		return makeDecision(ActionProxy, "GLOBAL")
 	}
-
-	// Rule mode (split routing)
 	if target.Domain != "" {
 		return r.decideDomainWith(target.Domain, target.Port, opts, custom)
 	}
@@ -587,21 +852,18 @@ func (r *Router) DecideDomain(raw string) Decision {
 	}
 	r.optMu.RLock()
 	opts := r.opts
-	custom := r.customRules
+	custom := r.customIdx
 	r.optMu.RUnlock()
 	return r.decideDomainWith(raw, 0, opts, custom)
 }
 
-func (r *Router) decideIPWith(ip netip.Addr, port uint16, opts Options, custom []customRule) Decision {
+func (r *Router) decideIPWith(ip netip.Addr, port uint16, opts Options, custom *customIndex) Decision {
 	ip = ip.Unmap()
 	if !ip.IsValid() {
 		return makeDecision(ActionProxy, "MATCH")
 	}
-	// Custom rules take highest priority (just like Clash/Bettbox rules order).
-	for _, cr := range custom {
-		if cr.matchIP(ip) || cr.matchPort(port) {
-			return makeDecision(cr.action, cr.tag)
-		}
+	if dec, ok := custom.matchIP(ip, port); ok {
+		return dec
 	}
 	if opts.BypassPrivate && IsPrivateIP(ip) {
 		return makeDecision(ActionDirect, "PRIVATE")
@@ -615,47 +877,75 @@ func (r *Router) decideIPWith(ip netip.Addr, port uint16, opts Options, custom [
 	return makeDecision(ActionProxy, "MATCH")
 }
 
-func (r *Router) decideDomainWith(raw string, port uint16, opts Options, custom []customRule) Decision {
-	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+// normalizeHost trims surrounding whitespace, optional IPv6 brackets, trailing dots,
+// and lowercases ASCII without allocating in the common already-lowercase case.
+func normalizeHost(raw string) string {
+	s := strings.TrimRight(strings.TrimSpace(raw), ".")
+	if len(s) >= 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		s = s[1 : len(s)-1]
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func (r *Router) decideDomainWith(raw string, port uint16, opts Options, custom *customIndex) Decision {
+	host := normalizeHost(raw)
 	if host == "" {
 		return makeDecision(ActionProxy, "MATCH")
 	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return r.decideIPWith(ip, port, opts, custom)
-	}
-	// 1. User custom rules first (override everything).
-	for _, cr := range custom {
-		if cr.matchDomain(host) || cr.matchPort(port) {
-			return makeDecision(cr.action, cr.tag)
+	if (host[0] >= '0' && host[0] <= '9') || strings.IndexByte(host, ':') >= 0 {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			return r.decideIPWith(ip, port, opts, custom)
 		}
 	}
+	// 1. User custom rules first (exact precedence via indexed min rule index).
+	if dec, ok := custom.matchDomain(host, port); ok {
+		return dec
+	}
 	// 2. Single-label local hostnames (e.g. "localhost", "router", "nas").
-	if opts.BypassPrivate && !strings.ContainsRune(host, '.') {
+	if opts.BypassPrivate && strings.IndexByte(host, '.') < 0 {
 		return makeDecision(ActionDirect, "LOCAL-HOST")
 	}
+	// Single-pass lookup across all built-in domain category bitmasks.
+	var mask uint8
+	cur := host
+	for {
+		if bits, ok := builtinDomains[cur]; ok {
+			mask |= bits
+		}
+		dot := strings.IndexByte(cur, '.')
+		if dot < 0 || dot+1 >= len(cur) {
+			break
+		}
+		cur = cur[dot+1:]
+	}
 	// 3. Optional conservative AdBlock.
-	if opts.AdBlock && matchSuffixSet(host, adBlockDomains) {
+	if opts.AdBlock && mask&domBitAdBlock != 0 {
 		return makeDecision(ActionReject, "ADBLOCK")
 	}
 	// 4. Force-proxy exceptions checked before .cn and suffix rules (anti-送中 safety).
-	if matchSuffixSet(host, forceProxyDomains) {
+	if mask&domBitForceProxy != 0 {
 		return makeDecision(ActionProxy, "FORCE-PROXY")
 	}
 	// 5. Local suffixes.
-	if opts.BypassPrivate && matchSuffixSet(host, localDomainSuffixes) {
+	if opts.BypassPrivate && mask&domBitLocal != 0 {
 		return makeDecision(ActionDirect, "LOCAL-DOMAIN")
 	}
 	// 6. Bettbox-aligned toggleable direct service sets.
-	if opts.AppleCNDirect && matchSuffixSet(host, appleCNDomains) {
+	if opts.AppleCNDirect && mask&domBitAppleCN != 0 {
 		return makeDecision(ActionDirect, "APPLE-CN")
 	}
-	if opts.MicrosoftCNDirect && matchSuffixSet(host, microsoftCNDomains) {
+	if opts.MicrosoftCNDirect && mask&domBitMicrosoftCN != 0 {
 		return makeDecision(ActionDirect, "MICROSOFT-CN")
 	}
-	if opts.GamesCNDirect && matchSuffixSet(host, gamesCNDomains) {
+	if opts.GamesCNDirect && mask&domBitGamesCN != 0 {
 		return makeDecision(ActionDirect, "GAMES-CN")
 	}
-	if opts.SynologyDirect && matchSuffixSet(host, synologyDomains) {
+	if opts.SynologyDirect && mask&domBitSynology != 0 {
 		return makeDecision(ActionDirect, "SYNOLOGY")
 	}
 	// 7. China TLDs (.cn / .中国 / .中國).
@@ -665,7 +955,7 @@ func (r *Router) decideDomainWith(raw string, port uint16, opts Options, custom 
 		return makeDecision(ActionDirect, "CN-TLD")
 	}
 	// 8. Core Mainland China suffixes.
-	if matchSuffixSet(host, cnDomainSuffixes) {
+	if mask&domBitCN != 0 {
 		return makeDecision(ActionDirect, "CN-DOMAIN")
 	}
 	return makeDecision(ActionProxy, "MATCH")
@@ -679,23 +969,4 @@ func (r *Router) ShouldDirect(target addr.Addr) bool {
 // ShouldDirectIP checks private/LAN ranges, embedded APNIC CN ranges, and recent CN DNS cache.
 func (r *Router) ShouldDirectIP(ip netip.Addr) bool {
 	return r.Decide("tcp", addr.Addr{IP: ip}).Action == ActionDirect
-}
-
-// ShouldDirectDomain reports whether domain routes directly under current mode and options.
-func (r *Router) ShouldDirectDomain(raw string) bool {
-	return r.DecideDomain(raw).Action == ActionDirect
-}
-
-func matchSuffixSet(host string, set map[string]struct{}) bool {
-	cur := host
-	for {
-		if _, ok := set[cur]; ok {
-			return true
-		}
-		dot := strings.IndexByte(cur, '.')
-		if dot < 0 || dot+1 >= len(cur) {
-			return false
-		}
-		cur = cur[dot+1:]
-	}
 }

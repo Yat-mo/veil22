@@ -44,9 +44,12 @@ func startTunFromSocket(socketName, socksAddr string, mtu int) (func(), error) {
 
 	buf := make([]byte, 16)
 	oob := make([]byte, syscall.CmsgSpace(4))
-	_, oobn, _, _, err := uc.ReadMsgUnix(buf, oob)
+	_, oobn, flags, _, err := uc.ReadMsgUnix(buf, oob)
 	if err != nil {
 		return nil, fmt.Errorf("recv tun fd: %w", err)
+	}
+	if flags&syscall.MSG_CTRUNC != 0 {
+		return nil, fmt.Errorf("control message truncated on %s", socketName)
 	}
 	msgs, err := syscall.ParseSocketControlMessage(oob[:oobn])
 	if err != nil {
@@ -55,9 +58,14 @@ func startTunFromSocket(socketName, socksAddr string, mtu int) (func(), error) {
 	tunFD := -1
 	for i := range msgs {
 		fds, ferr := syscall.ParseUnixRights(&msgs[i])
-		if ferr == nil && len(fds) > 0 {
-			tunFD = fds[0]
-			break
+		if ferr == nil {
+			for _, fd := range fds {
+				if tunFD < 0 {
+					tunFD = fd
+				} else {
+					_ = syscall.Close(fd)
+				}
+			}
 		}
 	}
 	if tunFD < 0 {

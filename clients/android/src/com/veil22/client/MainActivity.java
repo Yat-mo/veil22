@@ -42,11 +42,14 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
+import java.net.Proxy;
 import java.net.Socket;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -60,6 +63,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.veil22.client.VeilWidgets.CapsuleBarView;
 import static com.veil22.client.VeilWidgets.Palette;
@@ -85,7 +90,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     };
 
     private static final int[] NAV_ICON = {R.drawable.ms_home, R.drawable.ms_public, R.drawable.ms_alt_route, R.drawable.ms_settings};
-    private static final int[] NAV_ICON_ON = {R.drawable.ms_home_fill, R.drawable.ms_public_fill, R.drawable.ms_alt_route_fill, R.drawable.ms_settings_fill};
+    private static final int[] NAV_ICON_ON = {R.drawable.ms_home_fill, R.drawable.ms_public, R.drawable.ms_alt_route, R.drawable.ms_settings_fill};
     private static final String[] NAV_LABEL = {"首頁", "節點", "分流", "設定"};
 
     private NodeStore store;
@@ -93,8 +98,11 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     private Ui u;
     private Palette pal;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService pollExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService actionExec = Executors.newFixedThreadPool(3);
     private final ExecutorService pingPool = Executors.newFixedThreadPool(6);
+    private final AtomicBoolean pollInFlight = new AtomicBoolean(false);
+    private final AtomicInteger pingGen = new AtomicInteger(0);
 
     private int tab = TAB_HOME;
     private int sub = SUB_NONE;
@@ -123,6 +131,10 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     private LinearLayout heroNodeChip;
     private ImageView heroNodeChev;
     private int heroLook = -1;
+    private ValueAnimator heroAnim, topBarAnim;
+    private Boolean lastVpnChipMode = null, lastLanChipMode = null;
+    private boolean idleChartsZeroed = false;
+    private boolean pinging = false;
     private Ui.Segmented routeSeg;
     private TextView vpnChip, lanChip;
     private TextView rxText, txText, pingPill;
@@ -150,7 +162,6 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     private Ui.Segmented routeSegRules;
     private TextView routeDesc;
     private TextView statIpv4, statDomain, statCustom, statsHint;
-    private final Switch[] ruleSwitches = new Switch[7];
     private EditText ruleTestInput;
     private boolean ruleTestUdp = false;
     private LinearLayout ruleResult;
@@ -158,7 +169,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     private View customRulesItem, dnsItem;
 
     // ---- settings
-    private View connModeItem, poolItem, winItem, portItem, perAppItem, testUrlItem, themeItem;
+    private View connModeItem, poolItem, winItem, portItem, perAppItem, themeItem;
     private Switch lanSwitch, maskSwitch;
 
     // ---- sub pages
@@ -174,7 +185,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     private JSONObject ipInfo = null;
     private boolean checkingIP = false;
     private String ipError = null;
-    private JSONArray latestLogs = null;
+    private volatile JSONArray latestLogs = null;
     private String lastConnJson = "";
     private String lastLogText = "";
     private int pollTick = 0;
@@ -206,7 +217,9 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         }
         configureEdgeToEdge();
         setContentView(buildRootView());
-        handleIncomingIntent(getIntent());
+        if (savedInstanceState == null) {
+            handleIncomingIntent(getIntent());
+        }
         maybeAskNotificationPermission();
     }
 
@@ -247,6 +260,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
         handleIncomingIntent(intent);
     }
 
@@ -265,9 +279,13 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
-        io.shutdownNow();
+        ui.removeCallbacksAndMessages(null);
+        if (heroAnim != null) { heroAnim.cancel(); heroAnim = null; }
+        if (topBarAnim != null) { topBarAnim.cancel(); topBarAnim = null; }
+        pollExec.shutdownNow();
+        actionExec.shutdownNow();
         pingPool.shutdownNow();
+        super.onDestroy();
     }
 
     @Override
@@ -285,12 +303,19 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     private void handleIncomingIntent(Intent intent) {
         if (intent == null) return;
         Uri data = intent.getData();
-        if (data != null && "veil22".equals(data.getScheme())) {
+        if (data != null && "veil22".equalsIgnoreCase(data.getScheme())) {
+            intent.setData(null);
             NodeStore.Node added = store.addUri(data.toString(), null);
             if (added != null) {
                 toast("已匯入：" + added.name);
                 if (nodeList != null) renderNodes();
             }
+        }
+    }
+
+    private void runAction(Runnable r) {
+        if (!actionExec.isShutdown()) {
+            try { actionExec.execute(r); } catch (Exception ignored) {}
         }
     }
 
@@ -406,11 +431,14 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     private void setTopScrolled(boolean s) {
         if (s == topScrolled) return;
         topScrolled = s;
-        ValueAnimator a = ValueAnimator.ofObject(new ArgbEvaluator(),
+        if (topBarAnim != null) topBarAnim.cancel();
+        topBarAnim = ValueAnimator.ofObject(new ArgbEvaluator(),
                 s ? t.surface : t.surfaceContainer, s ? t.surfaceContainer : t.surface);
-        a.setDuration(200);
-        a.addUpdateListener(v -> topBar.setBackgroundColor((int) v.getAnimatedValue()));
-        a.start();
+        topBarAnim.setDuration(200);
+        topBarAnim.addUpdateListener(v -> {
+            if (topBar != null) topBar.setBackgroundColor((int) v.getAnimatedValue());
+        });
+        topBarAnim.start();
     }
 
     private View action(int icon, String desc, View.OnClickListener l) {
@@ -552,9 +580,12 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     }
 
     private void clearPageRefs() {
+        if (heroAnim != null) { heroAnim.cancel(); heroAnim = null; }
         heroCard = null; errorBanner = null; errorText = null; orb = null;
         heroPill = null; heroTitle = null; heroSub = null; heroNodeText = null; heroNodeChip = null; heroNodeChev = null;
         heroLook = -1;
+        lastVpnChipMode = null; lastLanChipMode = null;
+        idleChartsZeroed = false;
         routeSeg = null; vpnChip = null; lanChip = null;
         rxText = null; txText = null; pingPill = null; chart = null;
         sumTotal = null; upTotal = null; downTotal = null; trafficBar = null;
@@ -565,11 +596,10 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         latencyViews.clear();
         routeSegRules = null; routeDesc = null;
         statIpv4 = null; statDomain = null; statCustom = null; statsHint = null;
-        for (int i = 0; i < ruleSwitches.length; i++) ruleSwitches[i] = null;
         ruleTestInput = null; ruleResult = null; ruleResultPill = null; ruleResultTarget = null; ruleResultRule = null;
         customRulesItem = null; dnsItem = null;
         connModeItem = null; poolItem = null; winItem = null; portItem = null; perAppItem = null;
-        testUrlItem = null; themeItem = null;
+        themeItem = null;
         lanSwitch = null; maskSwitch = null;
         connList = null; connCountsRow = null; logText = null;
     }
@@ -578,11 +608,6 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
 
     @Override public int dp(int v) { return u.dp(v); }
     private int dp(float v) { return u.dp(v); }
-
-    @Override
-    public GradientDrawable roundBg(int fill, float radiusDp, int strokeColor, float strokeDp) {
-        return u.shape(fill, radiusDp, strokeColor, strokeDp);
-    }
 
     @Override
     public Drawable rippleBg(int fill, float radiusDp, int strokeColor, float strokeDp) {
@@ -642,7 +667,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         store.writeRulesFile();
         if (VeilVpnService.running && VeilVpnService.statsPort > 0) {
             final String body = store.buildRuleOptionsJson().toString();
-            io.execute(() -> {
+            runAction(() -> {
                 try {
                     api("POST", "/rules", body);
                     ui.post(() -> toast("規則已即時生效"));
@@ -855,11 +880,22 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         int bg = on ? t.primaryContainer : t.surfaceContainer;
         int fg = on ? t.onPrimaryContainer : t.onSurface;
         int fgSub = on ? M3Theme.alpha(t.onPrimaryContainer, 0.78f) : t.onSurfaceVariant;
-        ValueAnimator a = ValueAnimator.ofObject(new ArgbEvaluator(), fromBg, bg);
-        a.setDuration(450);
-        a.setInterpolator(M3Widgets.EMPHASIZED);
-        a.addUpdateListener(v -> heroCard.setBackground(u.shape((int) v.getAnimatedValue(), 28)));
-        a.start();
+        if (heroAnim != null) heroAnim.cancel();
+        final GradientDrawable cardBg = (heroCard.getBackground() instanceof GradientDrawable)
+                ? (GradientDrawable) heroCard.getBackground()
+                : u.shape(fromBg, 28);
+        heroCard.setBackground(cardBg);
+        heroAnim = ValueAnimator.ofObject(new ArgbEvaluator(), fromBg, bg);
+        heroAnim.setDuration(450);
+        heroAnim.setInterpolator(M3Widgets.EMPHASIZED);
+        heroAnim.addUpdateListener(v -> {
+            if (heroCard == null) {
+                v.cancel();
+                return;
+            }
+            cardBg.setColor((int) v.getAnimatedValue());
+        });
+        heroAnim.start();
         heroTitle.setTextColor(look == 3 ? t.error : fg);
         heroSub.setTextColor(fgSub);
         heroNodeText.setTextColor(fg);
@@ -894,11 +930,17 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     }
 
     private void styleModeChips() {
-        if (vpnChip != null) {
-            vpnChip.setText(store.isVpnMode() ? "VPN 模式" : "本地代理");
+        boolean vpn = store.isVpnMode();
+        if (vpnChip != null && (lastVpnChipMode == null || lastVpnChipMode != vpn)) {
+            lastVpnChipMode = vpn;
+            vpnChip.setText(vpn ? "VPN 模式" : "本地代理");
             u.styleChip(vpnChip, true);
         }
-        if (lanChip != null) u.styleChip(lanChip, store.isAllowLan());
+        boolean lan = store.isAllowLan();
+        if (lanChip != null && (lastLanChipMode == null || lastLanChipMode != lan)) {
+            lastLanChipMode = lan;
+            u.styleChip(lanChip, lan);
+        }
     }
 
     private int routeIndex() {
@@ -1220,7 +1262,8 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
             av.addView(ck, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
         } else {
             String flag = n.regionFlag();
-            String init = flag.isEmpty() ? (n.name.isEmpty() ? "?" : n.name.substring(0, 1).toUpperCase(Locale.ROOT)) : flag;
+            String first = n.name.isEmpty() ? "?" : new String(Character.toChars(n.name.codePointAt(0))).toUpperCase(Locale.ROOT);
+            String init = flag.isEmpty() ? first : flag;
             TextView f = u.text(init, flag.isEmpty() ? M3Theme.TITLE_M : M3Theme.TITLE_L, t.onSurfaceVariant);
             f.setGravity(Gravity.CENTER);
             av.addView(f, new FrameLayout.LayoutParams(-1, -1));
@@ -1267,7 +1310,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         styleLatency(lat, latency.get(n.id));
 
         FrameLayout more = u.iconButton(R.drawable.ms_more_vert, 0, "節點操作",
-                v -> MoreDialogs.showNodeActions(this, n, active));
+                v -> MoreDialogs.showNodeActions(this, n));
         if (active) u.tint((ImageView) more.getTag(), t.onSecondaryContainer);
         r.addView(more);
 
@@ -1276,7 +1319,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         r.setOnClickListener(v -> selectNode(n, active));
         r.setOnLongClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-            MoreDialogs.showNodeActions(this, n, active);
+            MoreDialogs.showNodeActions(this, n);
             return true;
         });
         return r;
@@ -1314,6 +1357,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
             toast("沒有可測試的節點");
             return;
         }
+        final int gen = pingGen.incrementAndGet();
         final int total = nodes.size();
         final int[] done = {0};
         for (NodeStore.Node n : nodes) {
@@ -1323,14 +1367,23 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         for (final NodeStore.Node n : nodes) {
             final String host = n.hostOnly();
             final int port = n.portOnly();
+            if (pingPool.isShutdown()) return;
             pingPool.execute(() -> {
+                if (pingGen.get() != gen) return;
                 int best = -1;
-                for (int k = 0; k < 2; k++) {        // best of two TCP handshakes
-                    int ms = tcpPing(host, port);
-                    if (ms >= 0 && (best < 0 || ms < best)) best = ms;
+                try {
+                    InetAddress addr = InetAddress.getByName(host);
+                    for (int k = 0; k < 2; k++) { // best of two TCP handshakes (excluding DNS)
+                        if (pingGen.get() != gen) return;
+                        int ms = tcpPing(addr, port);
+                        if (ms < 0) break; // avoid doubling timeout wait on unreachable host
+                        if (best < 0 || ms < best) best = ms;
+                    }
+                } catch (Exception ignored) {
                 }
                 final int res = best;
                 ui.post(() -> {
+                    if (pingGen.get() != gen) return;
                     latency.put(n.id, res);
                     styleLatency(latencyViews.get(n.id), res);
                     if (++done[0] == total) {
@@ -1342,11 +1395,11 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         }
     }
 
-    private static int tcpPing(String host, int port) {
+    private static int tcpPing(InetAddress addr, int port) {
         long t0 = System.nanoTime();
         try (Socket s = new Socket()) {
             s.setTcpNoDelay(true);
-            s.connect(new InetSocketAddress(host, port), 3000);
+            s.connect(new InetSocketAddress(addr, port), 3000);
             return (int) Math.max(1, (System.nanoTime() - t0) / 1_000_000L);
         } catch (Exception e) {
             return -1;
@@ -1371,7 +1424,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null
                 && cm.getPrimaryClip().getItemCount() > 0) {
             CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
-            if (cs != null && cs.toString().contains("veil22://")) {
+            if (cs != null && cs.toString().toLowerCase(Locale.ROOT).contains("veil22://")) {
                 List<NodeStore.Node> added = store.addBatchUris(cs.toString(), null);
                 if (!added.isEmpty()) {
                     toast(added.size() == 1 ? "已匯入：" + added.get(0).name : "已匯入 " + added.size() + " 個節點");
@@ -1436,7 +1489,6 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
             sw.setOnCheckedChangeListener((b, checked) -> {
                 if (!suppressSwitch) applyRuleOption(idx, checked);
             });
-            ruleSwitches[i] = sw;
             rows.add(switchItem(icons[i], toggles[i][0], toggles[i][1], sw));
         }
         page.addView(u.groupOf(rows, t.surfaceContainer), u.lpMatchWrap());
@@ -1554,7 +1606,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         u.stylePill(ruleResultPill, "測試中", t.onSurfaceVariant, t.surface);
         ruleResultTarget.setText(target);
         ruleResultRule.setText("");
-        io.execute(() -> {
+        runAction(() -> {
             try {
                 String q = "/rules/test?target=" + URLEncoder.encode(target, "UTF-8")
                         + "&proto=" + (udp ? "udp" : "tcp");
@@ -1648,8 +1700,6 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
             toast(checked ? "已開啟區網共享（重連生效）" : "已關閉區網共享");
         });
         net.add(switchItem(R.drawable.ms_lan, "允許區網連線", "同一 Wi-Fi 的裝置可經本機上網", lanSwitch));
-        testUrlItem = valueItem(R.drawable.ms_network_check, "延遲測試網址", "", v -> MoreDialogs.showTestUrlDialog(this));
-        net.add(testUrlItem);
         page.addView(u.groupOf(net, t.surfaceContainer), u.lpMatchWrap());
 
         add(u.sectionHeader("外觀與隱私"), 4);
@@ -1725,12 +1775,6 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         setSupporting(poolItem, store.getPoolConns() + " 條 · 遇到單流限速時加大");
         setSupporting(winItem, store.getStreamWinMB() + " MB · 高延遲鏈路可加大");
         setSupporting(portItem, store.getListenPort() + " · SOCKS5 + HTTP 混合監聽");
-        if (testUrlItem != null) {
-            String url = store.getTestUrl();
-            String shown = url;
-            for (String[] p : NodeStore.PRESET_TEST_URLS) if (p[1].equals(url)) shown = p[0];
-            setSupporting(testUrlItem, shown);
-        }
         if (perAppItem != null) {
             String m = store.getPerAppMode();
             int n = store.getPerAppPackages().size();
@@ -1854,22 +1898,27 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         if (lanIpText != null) lanIpText.setText(lanIpDisplay());
 
         if (!on) {
-            if (chart != null) chart.push(0, 0);
-            if (connBars != null) connBars.push(0);
-            if (memChart != null) memChart.push(0);
-            if (pingPill != null) {
-                pingPill.setText("測延遲");
-                u.stylePill(pingPill, "測延遲", t.onSecondaryContainer, t.secondaryContainer);
+            if (!idleChartsZeroed) {
+                idleChartsZeroed = true;
+                if (chart != null) chart.push(0, 0);
+                if (connBars != null) connBars.push(0);
+                if (memChart != null) memChart.push(0);
+                if (pingPill != null) {
+                    u.stylePill(pingPill, "測延遲", t.onSecondaryContainer, t.secondaryContainer);
+                }
             }
             return;
         }
+        idleChartsZeroed = false;
 
         pollTick++;
+        final boolean wantLogs = sub == SUB_LOGS;
         final boolean wantConns = sub == SUB_CONNS && (pollTick % 2 == 0 || lastConnJson.isEmpty());
-        io.execute(() -> {
+        if (pollExec.isShutdown() || !pollInFlight.compareAndSet(false, true)) return;
+        pollExec.execute(() -> {
             try {
-                JSONObject o = api("GET", "/status?logs=1", null);
-                latestLogs = o.optJSONArray("logs");
+                JSONObject o = api("GET", wantLogs ? "/status?logs=1" : "/status", null);
+                if (wantLogs) latestLogs = o.optJSONArray("logs");
                 ui.post(() -> applyStatus(o));
                 if (wantConns) {
                     final JSONObject c = api("GET", "/connections", null);
@@ -1878,6 +1927,8 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
                     });
                 }
             } catch (Exception ignored) {
+            } finally {
+                pollInFlight.set(false);
             }
         });
     }
@@ -1905,7 +1956,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         if (upTotal != null) upTotal.setText(formatBytes(txB));
         if (downTotal != null) downTotal.setText(formatBytes(rxB));
         if (sumTotal != null) sumTotal.setText(formatBytes((double) txB + (double) rxB));
-        if (pingPill != null && lastPingMs > 0) stylePing(pingPill, (int) lastPingMs);
+        if (pingPill != null && !pinging && lastPingMs > 0) stylePing(pingPill, (int) lastPingMs);
         if (activeConnsText != null) activeConnsText.setText(String.valueOf(active));
         if (connsDetail != null) {
             connsDetail.setText("代理 " + o.optLong("proxy_conns", 0) + " · 直連 " + o.optLong("direct_conns", 0));
@@ -1978,7 +2029,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         checkingIP = true;
         ipError = null;
         renderIpCard();
-        io.execute(() -> {
+        runAction(() -> {
             try {
                 JSONObject o = api("GET", "/check-ip", null);
                 ui.post(() -> {
@@ -2002,18 +2053,22 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
             toast("連線後可測量經代理的延遲");
             return;
         }
+        if (pinging) return;
+        pinging = true;
         if (pingPill != null) u.stylePill(pingPill, "測量中", t.onSurfaceVariant, t.surfaceContainerHighest);
-        io.execute(() -> {
+        runAction(() -> {
             try {
                 JSONObject o = api("POST", "/ping", null);
                 final long ms = o.optLong("ping_ms", 0);
                 ui.post(() -> {
+                    pinging = false;
                     lastPingMs = ms;
                     if (pingPill == null) return;
                     stylePing(pingPill, (int) ms);
                 });
             } catch (Exception e) {
                 ui.post(() -> {
+                    pinging = false;
                     if (pingPill != null) u.stylePill(pingPill, "逾時", t.onErrorContainer, t.errorContainer);
                 });
             }
@@ -2098,7 +2153,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
             toast("未連線");
             return;
         }
-        io.execute(() -> {
+        runAction(() -> {
             try {
                 api("DELETE", "/connections", null);
                 ui.post(() -> {
@@ -2118,11 +2173,12 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
 
     private String buildLogsString() {
         StringBuilder sb = new StringBuilder();
-        if (latestLogs != null && latestLogs.length() > 0) {
-            int start = Math.max(0, latestLogs.length() - 60);
-            for (int i = start; i < latestLogs.length(); i++) sb.append(latestLogs.optString(i)).append('\n');
+        JSONArray logs = latestLogs;
+        if (logs != null && logs.length() > 0) {
+            int start = Math.max(0, logs.length() - 60);
+            for (int i = start; i < logs.length(); i++) sb.append(logs.optString(i)).append('\n');
         } else {
-            List<String> buf = VeilVpnService.logBuffer;
+            List<String> buf = VeilVpnService.getLogsSnapshot();
             int start = Math.max(0, buf.size() - 60);
             for (int i = start; i < buf.size(); i++) sb.append(buf.get(i)).append('\n');
         }
@@ -2142,7 +2198,8 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     }
 
     private void clearLogs() {
-        io.execute(() -> {
+        VeilVpnService.clearLogs();
+        runAction(() -> {
             try {
                 api("DELETE", "/logs", null);
             } catch (Exception ignored) {
@@ -2189,10 +2246,14 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         final String label = NodeStore.routeModeLong(mode);
         refreshRulesTexts();
         if (VeilVpnService.running && VeilVpnService.statsPort > 0) {
-            io.execute(() -> {
+            runAction(() -> {
                 try {
                     api("POST", "/route?mode=" + mode, null);
                     ui.post(() -> {
+                        try {
+                            startService(new Intent(this, VeilVpnService.class)
+                                    .setAction(VeilVpnService.ACTION_REFRESH_NOTIF));
+                        } catch (Exception ignored) {}
                         toast("已切換為" + label);
                         refreshState();
                     });
@@ -2207,8 +2268,12 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     }
 
     private void toggleConnection() {
-        if (VeilVpnService.running || VeilVpnService.starting) stopTunnel();
-        else startTunnel();
+        if (VeilVpnService.running || VeilVpnService.starting
+                || System.currentTimeMillis() < optimisticStartUntil) {
+            stopTunnel();
+        } else {
+            startTunnel();
+        }
     }
 
     private void startTunnel() {
@@ -2313,34 +2378,38 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         String token = VeilVpnService.statsToken;
         if (port <= 0) throw new Exception("not running");
         URL url = new URL("http://127.0.0.1:" + port + path);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        boolean slow = path.startsWith("/ping") || path.startsWith("/check-ip");
-        conn.setRequestMethod(method);
-        conn.setConnectTimeout(900);
-        conn.setReadTimeout(slow ? 9500 : 2500);
-        conn.setRequestProperty("Authorization", "Bearer " + token);
-        if (body != null) {
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json");
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(body.getBytes(StandardCharsets.UTF_8));
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+        try {
+            boolean slow = path.startsWith("/ping") || path.startsWith("/check-ip");
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(900);
+            conn.setReadTimeout(slow ? 9500 : 2500);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            if (body != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
+                }
             }
+            int code = conn.getResponseCode();
+            String txt = readAll(conn, code);
+            if (code >= 400) throw new Exception("HTTP " + code);
+            return txt.isEmpty() ? new JSONObject() : new JSONObject(txt);
+        } finally {
+            conn.disconnect();
         }
-        int code = conn.getResponseCode();
-        String txt = readAll(conn);
-        conn.disconnect();
-        if (code >= 400) throw new Exception("HTTP " + code);
-        return txt.isEmpty() ? new JSONObject() : new JSONObject(txt);
     }
 
-    private static String readAll(HttpURLConnection c) throws Exception {
-        BufferedReader br = new BufferedReader(new InputStreamReader(
-                c.getResponseCode() >= 400 ? c.getErrorStream() : c.getInputStream()));
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = br.readLine()) != null) sb.append(line);
-        br.close();
-        return sb.toString();
+    private static String readAll(HttpURLConnection c, int code) throws Exception {
+        InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        if (in == null) return "";
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            return sb.toString();
+        }
     }
 
     // ====================================================================== formatting

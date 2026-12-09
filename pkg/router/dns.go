@@ -7,8 +7,16 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 )
+
+var dnsBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 4096)
+		return &b
+	},
+}
 
 // ExtractDNSQueryName extracts the lowercased first question QNAME from a raw DNS query packet.
 // Returns ("", false) for responses, empty questions, or malformed/looping packets.
@@ -174,11 +182,19 @@ func (r *Router) QueryDirectDNS(ctx context.Context, query []byte) ([]byte, erro
 }
 
 // QueryDirectDNSOpts forwards a raw DNS UDP query directly and optionally caches A/AAAA answers.
+// Validates DNS response Transaction ID and QR=1 before returning or caching.
 func (r *Router) QueryDirectDNSOpts(ctx context.Context, query []byte, cacheAnswers bool) ([]byte, error) {
+	if len(query) < 12 {
+		return nil, errors.New("truncated DNS query")
+	}
 	servers := r.DirectDNSServers()
 	if len(servers) == 0 {
 		return nil, errors.New("no direct DNS servers configured")
 	}
+	bp := dnsBufPool.Get().(*[]byte)
+	defer dnsBufPool.Put(bp)
+	buf := *bp
+
 	var lastErr error
 	for _, srv := range servers {
 		d := net.Dialer{Timeout: 1800 * time.Millisecond}
@@ -197,14 +213,18 @@ func (r *Router) QueryDirectDNSOpts(ctx context.Context, query []byte, cacheAnsw
 			lastErr = err
 			continue
 		}
-		buf := make([]byte, 4096)
 		n, err := c.Read(buf)
 		_ = c.Close()
-		if err != nil || n < 12 {
+		if err != nil {
 			lastErr = err
 			continue
 		}
-		resp := buf[:n]
+		if n < 12 || buf[0] != query[0] || buf[1] != query[1] || buf[2]&0x80 == 0 {
+			lastErr = errors.New("invalid or mismatched DNS response")
+			continue
+		}
+		resp := make([]byte, n)
+		copy(resp, buf[:n])
 		if cacheAnswers {
 			if ips := ExtractDNSAnswerIPs(resp); len(ips) > 0 {
 				r.CacheDirectIPs(ips)

@@ -145,13 +145,13 @@ func ParseCustomRules(lines []string) []customRule {
 			}
 			switch kindStr {
 			case "DOMAIN", "HOST":
-				v := strings.ToLower(strings.TrimSuffix(val, "."))
+				v := strings.ToLower(strings.TrimRight(val, "."))
 				if v != "" {
 					out = append(out, customRule{kind: ruleDomain, value: v, action: act, tag: "CUSTOM:DOMAIN"})
 				}
 				continue
 			case "DOMAIN-SUFFIX", "HOST-SUFFIX":
-				v := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(val, "+."), "."), "."))
+				v := strings.ToLower(strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(val, "+."), "*."), "."), "."))
 				if v != "" {
 					out = append(out, customRule{kind: ruleDomainSuffix, value: v, action: act, tag: "CUSTOM:SUFFIX"})
 				}
@@ -202,6 +202,9 @@ func ParseCustomRules(lines []string) []customRule {
 		} else if strings.HasPrefix(token, "reject:") {
 			act = ActionReject
 			token = strings.TrimSpace(token[len("reject:"):])
+		} else if strings.HasPrefix(token, "x:") {
+			act = ActionReject
+			token = strings.TrimSpace(token[len("x:"):])
 		}
 		if cr, ok := parseShorthandRule(token, act); ok {
 			out = append(out, cr)
@@ -218,7 +221,7 @@ func parseShorthandRule(raw string, act Action) (customRule, bool) {
 	if pfx, err := parsePrefixFlexible(s); err == nil {
 		return customRule{kind: ruleIPCIDR, prefix: pfx, action: act, tag: "CUSTOM:CIDR"}, true
 	}
-	s = strings.ToLower(strings.TrimSuffix(s, "."))
+	s = strings.ToLower(strings.TrimRight(s, "."))
 	if strings.HasPrefix(s, "+.") || strings.HasPrefix(s, "*.") || strings.HasPrefix(s, ".") {
 		s = strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(s, "+."), "*."), ".")
 		if s == "" {
@@ -235,6 +238,9 @@ func parseShorthandRule(raw string, act Action) (customRule, bool) {
 func parsePrefixFlexible(s string) (netip.Prefix, error) {
 	s = strings.TrimSpace(s)
 	if p, err := netip.ParsePrefix(s); err == nil {
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked(), nil
+		}
 		return p.Masked(), nil
 	}
 	ip, err := netip.ParseAddr(s)
@@ -254,7 +260,8 @@ func (c customRule) matchDomain(host string) bool {
 	case ruleDomain:
 		return host == c.value
 	case ruleDomainSuffix:
-		return host == c.value || strings.HasSuffix(host, "."+c.value)
+		v := c.value
+		return host == v || (len(host) > len(v) && host[len(host)-len(v)-1] == '.' && strings.HasSuffix(host, v))
 	case ruleDomainKeyword:
 		return strings.Contains(host, c.value)
 	default:
