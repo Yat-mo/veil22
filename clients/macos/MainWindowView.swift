@@ -1407,7 +1407,7 @@ struct MainWindowView: View {
                 }
 
                 HStack {
-                    Text("Veil22 v1.2.1 · Alma × Bettbox UI · 關閉視窗後保留於選單列")
+                    Text("Veil22 v1.2.2 · Alma × Bettbox UI · 關閉視窗後保留於選單列")
                         .font(.system(size: 11))
                         .foregroundColor(AlmaTheme.fgMuted)
                     Spacer()

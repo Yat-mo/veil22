@@ -538,7 +538,7 @@ public final class NodeStore {
     public String exportBackupJson() {
         try {
             JSONObject root = new JSONObject();
-            root.put("version", "1.2.1");
+            root.put("version", "1.2.2");
             JSONArray nodes = new JSONArray();
             for (Node n : getNodes()) nodes.put(n.toJson());
             root.put("profiles", nodes);

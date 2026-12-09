@@ -43,7 +43,7 @@ struct PopoverView: View {
 
     private var headerBar: some View {
         HStack(spacing: 8) {
-            EmblemBadge(size: 22)
+            EmblemBadge(size: 22, bordered: true)
             Text("Veil22")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(AlmaTheme.fg)

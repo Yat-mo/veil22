@@ -1645,6 +1645,9 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         id.setBackground(u.shape(t.surfaceContainer, 28));
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.mipmap.ic_launcher_round);
+        logo.setBackground(u.shape(Color.WHITE, 28));
+        logo.setClipToOutline(true);
+        logo.setForeground(u.shape(Color.TRANSPARENT, 28, t.outlineVariant, 1));
         id.addView(logo, new LinearLayout.LayoutParams(dp(56), dp(56)));
         LinearLayout idc = u.col();
         idc.addView(u.text("Veil22", M3Theme.TITLE_L, t.onSurface));
