@@ -37,17 +37,20 @@ func BenchmarkRecordConn16K_TLS13(b *testing.B) {
 	rc1, _ := NewRecordConn(c1, FramingTLS13, keys, true)
 	rc2, _ := NewRecordConn(c2, FramingTLS13, keys, false)
 
-	done := make(chan struct{})
+	done := make(chan int, 1)
+	pt := make([]byte, 16000)
 	go func() {
-		defer close(done)
+		defer rc2.Close()
 		scratch := make([]byte, MaxRecordPlaintext+64)
-		for {
-			if _, err := rc2.ReadRecordInto(scratch); err != nil {
+		for i := 0; i < b.N; i++ {
+			record, err := rc2.ReadRecordInto(scratch)
+			if err != nil || len(record) != len(pt) {
+				done <- i
 				return
 			}
 		}
+		done <- b.N
 	}()
-	pt := make([]byte, 16000)
 	b.SetBytes(int64(len(pt)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -55,9 +58,12 @@ func BenchmarkRecordConn16K_TLS13(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	_ = rc1.Close()
-	<-done
+	got := <-done
 	b.StopTimer()
+	_ = rc1.Close()
+	if got != b.N {
+		b.Fatalf("delivered %d of %d full records", got, b.N)
+	}
 }
 
 func BenchmarkDirectHandshakePQ(b *testing.B) {

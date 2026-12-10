@@ -33,7 +33,7 @@ final class MoreDialogs {
 
     interface Host {
         Context ctx();
-        VeilWidgets.Palette pal();
+        M3Theme colors();
         NodeStore store();
         int dp(int v);
         int dialogTheme();
@@ -98,7 +98,7 @@ final class MoreDialogs {
                     }
                 })
                 .create();
-        h.styleDialog(dlg, h.pal().primary);
+        h.styleDialog(dlg, h.colors().primary);
     }
 
     static void showEditNode(Host h, NodeStore.Node n) {
@@ -126,7 +126,7 @@ final class MoreDialogs {
                     }
                 })
                 .create();
-        h.styleDialog(dlg, h.pal().primary);
+        h.styleDialog(dlg, h.colors().primary);
     }
 
     static void confirmDeleteNode(Host h, NodeStore.Node n) {
@@ -138,7 +138,7 @@ final class MoreDialogs {
                     h.onNodesChanged();
                 })
                 .create();
-        h.styleDialog(dlg, h.pal().danger);
+        h.styleDialog(dlg, h.colors().error);
     }
 
     static void showNodeActions(Host h, NodeStore.Node n) {
@@ -153,7 +153,7 @@ final class MoreDialogs {
                     }
                 })
                 .create();
-        h.styleDialog(dlg, h.pal().primary);
+        h.styleDialog(dlg, h.colors().primary);
     }
 
     // ------------------------------------------------------------------ Rules
@@ -171,7 +171,7 @@ final class MoreDialogs {
         TextView hint = new TextView(h.ctx());
         hint.setText("支援 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / DST-PORT，"
                 + "可直接貼上 YAML 清單（- 'DOMAIN-SUFFIX,foo.com,DIRECT'）。自訂規則優先於內建大陸表。");
-        hint.setTextColor(h.pal().fgMuted);
+        hint.setTextColor(h.colors().onSurfaceVariant);
         hint.setTextSize(10);
         box.addView(hint);
 
@@ -184,7 +184,7 @@ final class MoreDialogs {
                     h.onSettingsChanged();
                 })
                 .create();
-        h.styleDialog(dlg, h.pal().primary);
+        h.styleDialog(dlg, h.colors().primary);
     }
 
     static void showDirectDnsDialog(Host h) {
@@ -195,7 +195,7 @@ final class MoreDialogs {
         gap(h, box, 8);
         TextView hint = new TextView(h.ctx());
         hint.setText("規則模式下，大陸域名會改用這組 DNS 取最快 CDN IP；留空恢復預設。");
-        hint.setTextColor(h.pal().fgMuted);
+        hint.setTextColor(h.colors().onSurfaceVariant);
         hint.setTextSize(10);
         box.addView(hint);
 
@@ -208,7 +208,7 @@ final class MoreDialogs {
                     h.onSettingsChanged();
                 })
                 .create();
-        h.styleDialog(dlg, h.pal().primary);
+        h.styleDialog(dlg, h.colors().primary);
     }
 
     // ------------------------------------------------------------------ Settings
@@ -239,7 +239,7 @@ final class MoreDialogs {
                     }
                 })
                 .create();
-        h.styleDialog(dlg, h.pal().primary);
+        h.styleDialog(dlg, h.colors().primary);
     }
 
     static void showPerAppPicker(Host h) {
@@ -302,7 +302,7 @@ final class MoreDialogs {
 
                 TextView hint = new TextView(ctx);
                 hint.setText("僅 VPN 模式生效；Veil22 自身永遠排除以防迴圈。");
-                hint.setTextColor(h.pal().fgMuted);
+                hint.setTextColor(h.colors().onSurfaceVariant);
                 hint.setTextSize(10);
                 hint.setPadding(0, h.dp(6), 0, h.dp(8));
                 box.addView(hint);
@@ -337,7 +337,7 @@ final class MoreDialogs {
                             h.toast("已儲存（重連後生效）");
                         })
                         .create();
-                h.styleDialog(dlg, h.pal().primary);
+                h.styleDialog(dlg, h.colors().primary);
             });
         }, "veil22-applist").start();
     }
@@ -345,8 +345,8 @@ final class MoreDialogs {
     private static void restyleModes(Host h, TextView[] btns, int sel) {
         for (int i = 0; i < btns.length; i++) {
             boolean on = (i == sel);
-            btns[i].setBackground(h.rippleBg(on ? h.pal().primary : h.pal().muted, 8, 0, 0));
-            btns[i].setTextColor(on ? h.pal().primaryFg : h.pal().fgMuted);
+            btns[i].setBackground(h.rippleBg(on ? h.colors().primary : h.colors().surfaceContainerHighest, 8, 0, 0));
+            btns[i].setTextColor(on ? h.colors().onPrimary : h.colors().onSurfaceVariant);
         }
     }
 
@@ -395,6 +395,6 @@ final class MoreDialogs {
                     }
                 })
                 .create();
-        h.styleDialog(dlg, h.pal().primary);
+        h.styleDialog(dlg, h.colors().primary);
     }
 }

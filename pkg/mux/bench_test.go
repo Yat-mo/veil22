@@ -65,17 +65,23 @@ func benchMuxThroughput(b *testing.B, chunkSize int, jitter bool, cid vcrypto.Ci
 	}
 	off, _ := padding.Preset("off")
 
-	srvDone := make(chan struct{})
+	type delivery struct {
+		bytes int64
+		err   error
+	}
+	srvDone := make(chan delivery, 1)
 	srv := NewSession(rc2, SessionOptions{
 		IsClient:         false,
 		PaddingScheme:    off,
 		BulkRecordJitter: jitter,
 		OnStream: func(st *Stream) {
-			defer close(srvDone)
 			defer st.Close()
-			_ = st.SendSYNACK(nil)
-			buf := make([]byte, 64*1024)
-			_, _ = io.CopyBuffer(io.Discard, st, buf)
+			if err := st.SendSYNACK(nil); err != nil {
+				srvDone <- delivery{err: err}
+				return
+			}
+			n, err := io.CopyBuffer(io.Discard, st, make([]byte, 64*1024))
+			srvDone <- delivery{n, err}
 		},
 	})
 	defer srv.Close()
@@ -99,9 +105,14 @@ func benchMuxThroughput(b *testing.B, chunkSize int, jitter bool, cid vcrypto.Ci
 			b.Fatal(err)
 		}
 	}
-	_ = st.CloseWrite()
-	<-srvDone
+	if err := st.CloseWrite(); err != nil {
+		b.Fatal(err)
+	}
+	got := <-srvDone
 	b.StopTimer()
+	if got.err != nil || got.bytes != int64(b.N)*int64(chunkSize) {
+		b.Fatalf("incomplete mux delivery: bytes=%d err=%v", got.bytes, got.err)
+	}
 }
 
 func BenchmarkMuxThroughput64K_AES256(b *testing.B) {

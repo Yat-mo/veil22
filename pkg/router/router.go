@@ -352,15 +352,26 @@ type rawConnRecord struct {
 // customIndex pre-indexes compiled custom rules for O(1) lookup while preserving
 // exact first-match rule precedence via minimum rule index.
 type customIndex struct {
-	rules     []customRule
-	domainIdx map[string]int
-	suffixIdx map[string]int
-	portIdx   map[uint16]int
-	keywords  []int
-	v4MaskBit uint64
-	v4Maps    [33]map[uint32]int
-	v6Lens    []uint8
-	v6Maps    map[uint8]map[netip.Prefix]int
+	rules         []customRule
+	domainIdx     map[string]int
+	suffixIdx     map[string]int
+	portIdx       map[uint16]int
+	keywords      []int
+	keywordLookup *keywordIndex
+	v4MaskBit     uint64
+	v4Maps        [33]map[uint32]int
+	v6Lens        []uint8
+	v6Maps        map[uint8]map[netip.Prefix]int
+}
+
+func keepFirst[K comparable](m map[K]int, k K, i int) map[K]int {
+	if m == nil {
+		m = make(map[K]int)
+	}
+	if _, ok := m[k]; !ok {
+		m[k] = i
+	}
+	return m
 }
 
 func buildCustomIndex(rules []customRule) *customIndex {
@@ -368,32 +379,16 @@ func buildCustomIndex(rules []customRule) *customIndex {
 		return nil
 	}
 	ix := &customIndex{rules: rules}
-	var v6Seen [129]bool
 	for i, r := range rules {
 		switch r.kind {
 		case ruleDomain:
-			if ix.domainIdx == nil {
-				ix.domainIdx = make(map[string]int)
-			}
-			if _, exists := ix.domainIdx[r.value]; !exists {
-				ix.domainIdx[r.value] = i
-			}
+			ix.domainIdx = keepFirst(ix.domainIdx, r.value, i)
 		case ruleDomainSuffix:
-			if ix.suffixIdx == nil {
-				ix.suffixIdx = make(map[string]int)
-			}
-			if _, exists := ix.suffixIdx[r.value]; !exists {
-				ix.suffixIdx[r.value] = i
-			}
+			ix.suffixIdx = keepFirst(ix.suffixIdx, r.value, i)
 		case ruleDomainKeyword:
 			ix.keywords = append(ix.keywords, i)
 		case ruleDstPort:
-			if ix.portIdx == nil {
-				ix.portIdx = make(map[uint16]int)
-			}
-			if _, exists := ix.portIdx[r.port]; !exists {
-				ix.portIdx[r.port] = i
-			}
+			ix.portIdx = keepFirst(ix.portIdx, r.port, i)
 		case ruleIPCIDR:
 			a := r.prefix.Addr()
 			bl := r.prefix.Bits()
@@ -401,30 +396,22 @@ func buildCustomIndex(rules []customRule) *customIndex {
 				b4 := a.As4()
 				key := binary.BigEndian.Uint32(b4[:]) & v4BitMask(bl)
 				if ix.v4Maps[bl] == nil {
-					ix.v4Maps[bl] = make(map[uint32]int)
 					ix.v4MaskBit |= uint64(1) << uint(bl)
 				}
-				if _, exists := ix.v4Maps[bl][key]; !exists {
-					ix.v4Maps[bl][key] = i
-				}
+				ix.v4Maps[bl] = keepFirst(ix.v4Maps[bl], key, i)
 			} else if a.Is6() {
 				u := uint8(bl)
 				if ix.v6Maps == nil {
 					ix.v6Maps = make(map[uint8]map[netip.Prefix]int)
 				}
 				if ix.v6Maps[u] == nil {
-					ix.v6Maps[u] = make(map[netip.Prefix]int)
-				}
-				if !v6Seen[bl] {
-					v6Seen[bl] = true
 					ix.v6Lens = append(ix.v6Lens, u)
 				}
-				if _, exists := ix.v6Maps[u][r.prefix]; !exists {
-					ix.v6Maps[u][r.prefix] = i
-				}
+				ix.v6Maps[u] = keepFirst(ix.v6Maps[u], r.prefix, i)
 			}
 		}
 	}
+	ix.keywordLookup = indexKeywords(rules, ix.keywords)
 	return ix
 }
 
@@ -466,13 +453,18 @@ func (ix *customIndex) matchDomain(host string, port uint16) (Decision, bool) {
 			cur = cur[dot+1:]
 		}
 	}
-	for _, i := range ix.keywords {
-		if i >= best {
-			break
-		}
-		if strings.Contains(host, ix.rules[i].value) {
-			best = i
-			break
+	if ix.keywordLookup != nil && len(host) <= 255 {
+		best = ix.keywordLookup.earliest(host, best)
+	} else {
+		// Keep the linear matcher for tiny lists and non-DNS-sized API inputs.
+		for _, i := range ix.keywords {
+			if i >= best {
+				break
+			}
+			if strings.Contains(host, ix.rules[i].value) {
+				best = i
+				break
+			}
 		}
 	}
 	if best < len(ix.rules) {
@@ -528,7 +520,6 @@ type Router struct {
 	rejectConns  atomic.Uint64
 	tcpConns     atomic.Uint64
 	udpConns     atomic.Uint64
-	nextRecID    atomic.Uint64
 
 	optMu     sync.RWMutex
 	opts      Options
@@ -539,10 +530,11 @@ type Router struct {
 	cacheMu     sync.RWMutex
 	directIPExp map[netip.Addr]int64 // unix nano expiry
 
-	recMu    sync.Mutex
-	recRing  [maxRecentRecords]rawConnRecord
-	recHead  int // next write slot
-	recCount int
+	recMu     sync.Mutex
+	nextRecID uint64 // assigned under recMu, at insertion
+	recRing   [maxRecentRecords]rawConnRecord
+	recHead   int // next write slot
+	recCount  int
 }
 
 // New constructs a Router initialized to initialMode with optional local DNS servers
@@ -702,16 +694,16 @@ func (r *Router) RecordEvent(network, target string, d Decision) {
 	case "udp", "dns":
 		r.udpConns.Add(1)
 	}
-	rec := rawConnRecord{
-		id:      r.nextRecID.Add(1),
+	r.recMu.Lock()
+	r.nextRecID++
+	r.recRing[r.recHead] = rawConnRecord{
+		id:      r.nextRecID,
 		unixSec: time.Now().Unix(),
 		network: network,
 		target:  target,
 		action:  d.Action,
 		rule:    d.Rule,
 	}
-	r.recMu.Lock()
-	r.recRing[r.recHead] = rec
 	r.recHead = (r.recHead + 1) % maxRecentRecords
 	if r.recCount < maxRecentRecords {
 		r.recCount++
@@ -720,12 +712,18 @@ func (r *Router) RecordEvent(network, target string, d Decision) {
 }
 
 // RecentConnections returns recent routing events ordered newest-first.
-func (r *Router) RecentConnections() []ConnRecord {
+func (r *Router) RecentConnections() []ConnRecord { return r.RecentConnectionsLimit(-1) }
+
+// RecentConnectionsLimit returns the newest prefix. Negative means all retained rows.
+func (r *Router) RecentConnectionsLimit(limit int) []ConnRecord {
 	if r == nil {
 		return nil
 	}
 	r.recMu.Lock()
 	n := r.recCount
+	if limit >= 0 {
+		n = min(n, limit)
+	}
 	head := r.recHead
 	var snap [maxRecentRecords]rawConnRecord
 	for i := 0; i < n; i++ {
@@ -821,12 +819,16 @@ func (r *Router) Decide(network string, target addr.Addr) Decision {
 		return makeDecision(ActionDirect, "DIRECT")
 	}
 
+	quicPort := network == "udp" && target.Port == 443
+	if mode == ModeGlobal && !quicPort {
+		return makeDecision(ActionProxy, "GLOBAL")
+	}
 	r.optMu.RLock()
 	opts := r.opts
 	custom := r.customIdx
 	r.optMu.RUnlock()
 
-	if opts.BlockQUIC && network == "udp" && target.Port == 443 {
+	if quicPort && opts.BlockQUIC {
 		return makeDecision(ActionReject, "QUIC-BLOCK")
 	}
 	if mode == ModeGlobal {
@@ -840,21 +842,7 @@ func (r *Router) Decide(network string, target addr.Addr) Decision {
 
 // DecideDomain evaluates the full routing verdict for a domain name (e.g. DNS split or rule test).
 func (r *Router) DecideDomain(raw string) Decision {
-	if r == nil {
-		return makeDecision(ActionProxy, "GLOBAL")
-	}
-	mode := r.Mode()
-	if mode == ModeDirect {
-		return makeDecision(ActionDirect, "DIRECT")
-	}
-	if mode == ModeGlobal {
-		return makeDecision(ActionProxy, "GLOBAL")
-	}
-	r.optMu.RLock()
-	opts := r.opts
-	custom := r.customIdx
-	r.optMu.RUnlock()
-	return r.decideDomainWith(raw, 0, opts, custom)
+	return r.Decide("dns", addr.Addr{Domain: raw})
 }
 
 func (r *Router) decideIPWith(ip netip.Addr, port uint16, opts Options, custom *customIndex) Decision {

@@ -914,7 +914,32 @@ func (st *Stream) addSendWindowU32(delta uint32) {
 	st.addSendWindow(int(delta))
 }
 
+// waitReady wakes on state change or session close; the caller rechecks its
+// locked predicates. Only a real deadline creates a timer.
+func waitReady(notify, closed <-chan struct{}, deadline time.Time) error {
+	var expiry <-chan time.Time
+	if !deadline.IsZero() {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return context.DeadlineExceeded
+		}
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		expiry = t.C
+	}
+	select {
+	case <-notify:
+	case <-closed:
+	case <-expiry:
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func (st *Stream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if st.proto == ProtoUDP {
 		pkt, err := st.ReadPacketRaw()
 		if err != nil {
@@ -960,27 +985,8 @@ func (st *Stream) Read(p []byte) (int, error) {
 		dl := st.readDeadline
 		st.rmu.Unlock()
 
-		var timer *time.Timer
-		var tc <-chan time.Time
-		if !dl.IsZero() {
-			wait := time.Until(dl)
-			if wait <= 0 {
-				return 0, context.DeadlineExceeded
-			}
-			timer = time.NewTimer(wait)
-			tc = timer.C
-		}
-		select {
-		case <-st.readNotify:
-		case <-st.session.die:
-		case <-tc:
-			if timer != nil {
-				timer.Stop()
-			}
-			return 0, context.DeadlineExceeded
-		}
-		if timer != nil {
-			timer.Stop()
+		if err := waitReady(st.readNotify, st.session.die, dl); err != nil {
+			return 0, err
 		}
 	}
 }
@@ -1006,27 +1012,8 @@ func (st *Stream) Write(p []byte) (int, error) {
 		for st.sendWindow <= 0 && !st.localFIN && !st.session.IsClosed() {
 			dl := st.writeDeadline
 			st.wmu.Unlock()
-			var timer *time.Timer
-			var tc <-chan time.Time
-			if !dl.IsZero() {
-				wait := time.Until(dl)
-				if wait <= 0 {
-					return written, context.DeadlineExceeded
-				}
-				timer = time.NewTimer(wait)
-				tc = timer.C
-			}
-			select {
-			case <-st.writeNotify:
-			case <-st.session.die:
-			case <-tc:
-				if timer != nil {
-					timer.Stop()
-				}
-				return written, context.DeadlineExceeded
-			}
-			if timer != nil {
-				timer.Stop()
+			if err := waitReady(st.writeNotify, st.session.die, dl); err != nil {
+				return written, err
 			}
 			st.wmu.Lock()
 		}

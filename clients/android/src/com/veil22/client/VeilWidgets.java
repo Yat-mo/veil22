@@ -10,29 +10,9 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.view.View;
 
-/** Lightweight Palette bridge + Canvas charts (zero external chart bloat). */
+/** Small dashboard charts drawn directly on Canvas. */
 final class VeilWidgets {
     private VeilWidgets() {}
-
-    static final class Palette {
-        final int muted;
-        final int fgMuted;
-        final int primary;
-        final int primaryFg;
-        final int danger;
-
-        private Palette(M3Theme t) {
-            muted = t.surfaceContainerHighest;
-            fgMuted = t.onSurfaceVariant;
-            primary = t.primary;
-            primaryFg = t.onPrimary;
-            danger = t.error;
-        }
-
-        static Palette of(M3Theme t) {
-            return new Palette(t);
-        }
-    }
 
     /** Smooth Bezier area sparkline matching Memory card. */
     static final class SpeedChartView extends View {
@@ -114,10 +94,10 @@ final class VeilWidgets {
         private final float[] values;
         private final float gapPx;
 
-        CapsuleBarView(Context ctx, Palette pal, int count) {
+        CapsuleBarView(Context ctx, M3Theme theme, int count) {
             super(ctx);
-            this.activeColor = pal.primary;
-            this.mutedColor = pal.muted;
+            this.activeColor = theme.primary;
+            this.mutedColor = theme.surfaceContainerHighest;
             this.values = new float[count];
             this.gapPx = 3.5f * ctx.getResources().getDisplayMetrics().density;
             barPaint.setStyle(Paint.Style.FILL);

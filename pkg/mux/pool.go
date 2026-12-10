@@ -159,28 +159,27 @@ func (p *Pool) OpenUDP(ctx context.Context, target addr.Addr) (*Stream, error) {
 	return p.open(ctx, ProtoUDP, target, nil)
 }
 
-func shouldDropSessionOnOpenErr(err error) bool {
-	if err == nil || errors.Is(err, ErrMaxStreams) || errors.Is(err, context.Canceled) {
-		return false
-	}
-	var remoteErr *RemoteOpenError
-	return !errors.As(err, &remoteErr)
-}
-
 func (p *Pool) open(ctx context.Context, proto byte, target addr.Addr, earlyData []byte) (*Stream, error) {
-	// Try reusing an existing session (LIFO: highest PoolSeq first).
-	if sess := p.pickSession(); sess != nil {
-		st, err := sess.OpenStream(ctx, proto, target, earlyData)
+	// All three acquisition paths must make the same keep/drop decision.
+	try := func(sess *Session) (st *Stream, err error, retry bool) {
+		st, err = sess.OpenStream(ctx, proto, target, earlyData)
 		if err == nil {
-			return st, nil
+			return st, nil, false
 		}
 		var remoteErr *RemoteOpenError
 		if errors.As(err, &remoteErr) || errors.Is(err, context.Canceled) {
-			return nil, err
+			return nil, err, false
 		}
-		if shouldDropSessionOnOpenErr(err) && sess.ActiveStreams() == 0 {
+		if !errors.Is(err, ErrMaxStreams) && sess.ActiveStreams() == 0 {
 			_ = sess.Close()
 			p.removeSession(sess)
+		}
+		return nil, err, true
+	}
+	// Try reusing an existing session (LIFO: highest PoolSeq first).
+	if sess := p.pickSession(); sess != nil {
+		if st, err, retry := try(sess); !retry {
+			return st, err
 		}
 	}
 
@@ -188,17 +187,8 @@ func (p *Pool) open(ctx context.Context, proto byte, target addr.Addr, earlyData
 	p.dialMu.Lock()
 	if sess := p.pickSession(); sess != nil {
 		p.dialMu.Unlock()
-		st, err := sess.OpenStream(ctx, proto, target, earlyData)
-		if err == nil {
-			return st, nil
-		}
-		var remoteErr *RemoteOpenError
-		if errors.As(err, &remoteErr) || errors.Is(err, context.Canceled) {
-			return nil, err
-		}
-		if shouldDropSessionOnOpenErr(err) && sess.ActiveStreams() == 0 {
-			_ = sess.Close()
-			p.removeSession(sess)
+		if st, err, retry := try(sess); !retry {
+			return st, err
 		}
 		p.dialMu.Lock()
 	}
@@ -207,15 +197,8 @@ func (p *Pool) open(ctx context.Context, proto byte, target addr.Addr, earlyData
 	if err != nil {
 		return nil, err
 	}
-	st, err := sess.OpenStream(ctx, proto, target, earlyData)
-	if err != nil {
-		if shouldDropSessionOnOpenErr(err) && sess.ActiveStreams() == 0 {
-			_ = sess.Close()
-			p.removeSession(sess)
-		}
-		return nil, err
-	}
-	return st, nil
+	st, err, _ := try(sess)
+	return st, err
 }
 
 func (p *Pool) pickSession() *Session {

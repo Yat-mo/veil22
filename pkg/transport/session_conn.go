@@ -63,16 +63,19 @@ type RecordConn struct {
 	writeKey   []byte
 	writeIV    [vcrypto.NonceSize]byte
 	writeAEAD  cipher.AEAD
+	writeNonce [vcrypto.NonceSize]byte // scratch protected by writeMu
 	writeSeq   uint64
 	writeBytes uint64
 	writeErr   error // fail-closed after any write error to prevent AEAD nonce reuse
 
-	readMu   sync.Mutex
-	br       *bufio.Reader
-	readKey  []byte
-	readIV   [vcrypto.NonceSize]byte
-	readAEAD cipher.AEAD
-	readSeq  uint64
+	readMu    sync.Mutex
+	br        *bufio.Reader
+	readKey   []byte
+	readIV    [vcrypto.NonceSize]byte
+	readAEAD  cipher.AEAD
+	readNonce [vcrypto.NonceSize]byte // scratch protected by readMu
+	readHdr   [tlsrecord.HeaderLen]byte
+	readSeq   uint64
 
 	closed    atomic.Bool
 	alertSent atomic.Bool
@@ -152,8 +155,8 @@ func (rc *RecordConn) writeRecordLocked(plaintext []byte, rekeyAfter bool) error
 		binary.BigEndian.PutUint16(buf[0:2], uint16(ctLen))
 	}
 
-	nonce := vcrypto.MakeNonce(rc.writeIV, rc.writeSeq)
-	buf = rc.writeAEAD.Seal(buf, nonce[:], plaintext, buf[:hdrLen])
+	rc.writeNonce = vcrypto.MakeNonce(rc.writeIV, rc.writeSeq)
+	buf = rc.writeAEAD.Seal(buf, rc.writeNonce[:], plaintext, buf[:hdrLen])
 
 	_, err := rc.raw.Write(buf)
 	wireBufPool.Put(bp)
@@ -282,30 +285,21 @@ func (rc *RecordConn) ReadRecordInto(scratch []byte) ([]byte, error) {
 		return nil, ErrSeqExhausted
 	}
 
-	var hdr []byte
-	var ctLen int
+	hdr := rc.readHdr[:2]
 	if rc.framing == FramingTLS13 {
-		var h [tlsrecord.HeaderLen]byte
-		if _, err := io.ReadFull(rc.br, h[:]); err != nil {
-			rc.readMu.Unlock()
-			return nil, err
-		}
-		if h[0] != tlsrecord.TypeApplicationData || h[1] != 0x03 || h[2] != 0x03 {
-			rc.readMu.Unlock()
-			rc.sendFakeAlert()
-			return nil, fmt.Errorf("%w: %x", ErrUnexpectedType, h[:3])
-		}
-		ctLen = int(binary.BigEndian.Uint16(h[3:5]))
-		hdr = h[:]
-	} else {
-		var h [2]byte
-		if _, err := io.ReadFull(rc.br, h[:]); err != nil {
-			rc.readMu.Unlock()
-			return nil, err
-		}
-		ctLen = int(binary.BigEndian.Uint16(h[:]))
-		hdr = h[:]
+		hdr = rc.readHdr[:]
 	}
+	if _, err := io.ReadFull(rc.br, hdr); err != nil {
+		rc.readMu.Unlock()
+		return nil, err
+	}
+	if rc.framing == FramingTLS13 && (hdr[0] != tlsrecord.TypeApplicationData || hdr[1] != 0x03 || hdr[2] != 0x03) {
+		err := fmt.Errorf("%w: %x", ErrUnexpectedType, hdr[:3])
+		rc.readMu.Unlock()
+		rc.sendFakeAlert()
+		return nil, err
+	}
+	ctLen := int(binary.BigEndian.Uint16(hdr[len(hdr)-2:]))
 
 	if ctLen < vcrypto.AEADTagSize || ctLen > MaxRecordPlaintext+vcrypto.AEADTagSize {
 		rc.readMu.Unlock()
@@ -326,8 +320,8 @@ func (rc *RecordConn) ReadRecordInto(scratch []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	nonce := vcrypto.MakeNonce(rc.readIV, rc.readSeq)
-	pt, err := rc.readAEAD.Open(ct[:0], nonce[:], ct, hdr)
+	rc.readNonce = vcrypto.MakeNonce(rc.readIV, rc.readSeq)
+	pt, err := rc.readAEAD.Open(ct[:0], rc.readNonce[:], ct, hdr)
 	if err != nil {
 		rc.readMu.Unlock()
 		if rc.framing == FramingTLS13 {
@@ -368,10 +362,12 @@ func (rc *RecordConn) Close() error {
 	rc.writeMu.Lock()
 	vcrypto.Zeroize(rc.writeKey)
 	vcrypto.Zeroize(rc.writeIV[:])
+	vcrypto.Zeroize(rc.writeNonce[:])
 	rc.writeMu.Unlock()
 	rc.readMu.Lock()
 	vcrypto.Zeroize(rc.readKey)
 	vcrypto.Zeroize(rc.readIV[:])
+	vcrypto.Zeroize(rc.readNonce[:])
 	if rc.br != nil {
 		rc.br.Reset(nil)
 		readBufPool.Put(rc.br)

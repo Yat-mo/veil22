@@ -140,6 +140,7 @@ final class VeilController: ObservableObject {
 
     var filteredConnections: [ConnRecord] {
         let q = connSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if connFilter == "all" && q.isEmpty { return connections }
         return connections.filter { rec in
             if connFilter != "all" && rec.action != connFilter { return false }
             if !q.isEmpty && !rec.target.lowercased().contains(q) && !rec.rule.lowercased().contains(q) {
@@ -164,10 +165,6 @@ final class VeilController: ObservableObject {
         default:
             return logs
         }
-    }
-
-    var listenAddress: String {
-        "\(settings.allowLAN ? "0.0.0.0" : "127.0.0.1"):\(settings.listenPort)"
     }
 
     var effectiveBypassDomains: [String] {
@@ -628,7 +625,7 @@ final class VeilController: ObservableObject {
     private func fetchStatus() async {
         let gen = sessionGen
         let wantLogs = (activeTab == .logs)
-        guard let req = apiRequest(wantLogs ? "/status?logs=1" : "/status", timeout: 1.5) else { return }
+        guard let req = apiRequest(wantLogs ? "/status?compact=1&logs=1" : "/status?compact=1", timeout: 1.5) else { return }
         do {
             let (data, resp) = try await loopbackSession.data(for: req)
             guard sessionGen == gen, (resp as? HTTPURLResponse)?.statusCode == 200 else { return }

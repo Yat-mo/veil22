@@ -601,7 +601,9 @@ struct MainWindowView: View {
     // MARK: - 2. Proxies Page (Bettbox 2-Column ProxyCard Grid)
 
     private var proxiesPage: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let profiles = ctl.filteredProfiles
+        let selectedID = ctl.selectedProfile?.id
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text("節點")
                     .font(.system(size: 20, weight: .semibold))
@@ -682,7 +684,7 @@ struct MainWindowView: View {
                 .almaSurface(radius: 9)
             }
 
-            if ctl.filteredProfiles.isEmpty {
+            if profiles.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "safari")
                         .font(.system(size: 32, weight: .light))
@@ -698,8 +700,8 @@ struct MainWindowView: View {
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 11), GridItem(.flexible(), spacing: 11)], spacing: 11) {
-                        ForEach(ctl.filteredProfiles) { prof in
-                            proxyNodeCard(prof)
+                        ForEach(profiles) { prof in
+                            proxyNodeCard(prof, selected: prof.id == selectedID)
                         }
                     }
                     .padding(.bottom, 18)
@@ -709,8 +711,7 @@ struct MainWindowView: View {
         .padding(.horizontal, 22)
     }
 
-    private func proxyNodeCard(_ prof: NodeProfile) -> some View {
-        let selected = (prof.id == ctl.selectedProfile?.id)
+    private func proxyNodeCard(_ prof: NodeProfile, selected: Bool) -> some View {
         let delay = ctl.nodeDelays[prof.id]
         return BentoCard(padding: 13, isSelected: selected) {
             VStack(alignment: .leading, spacing: 9) {
@@ -1072,7 +1073,8 @@ struct MainWindowView: View {
     // MARK: - 4. Connections Page
 
     private var connectionsPage: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        let rows = ctl.filteredConnections
+        return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 Text("連線記錄")
                     .font(.system(size: 20, weight: .semibold))
@@ -1117,7 +1119,7 @@ struct MainWindowView: View {
                 .almaSurface(radius: 7)
             }
 
-            if ctl.filteredConnections.isEmpty {
+            if rows.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "point.3.connected.trianglepath.dotted")
                         .font(.system(size: 28, weight: .light))
@@ -1130,8 +1132,8 @@ struct MainWindowView: View {
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(ctl.filteredConnections.enumerated()), id: \.element.id) { idx, rec in
-                            if idx > 0 {
+                        ForEach(rows) { rec in
+                            if rec.id != rows.first?.id {
                                 Rectangle().fill(AlmaTheme.borderSoft).frame(height: 0.75)
                             }
                             HStack(spacing: 10) {
@@ -1407,7 +1409,7 @@ struct MainWindowView: View {
                 }
 
                 HStack {
-                    Text("Veil22 v1.2.2 · Alma × Bettbox UI · 關閉視窗後保留於選單列")
+                    Text("Veil22 v1.2.3 · Alma × Bettbox UI · 關閉視窗後保留於選單列")
                         .font(.system(size: 11))
                         .foregroundColor(AlmaTheme.fgMuted)
                     Spacer()

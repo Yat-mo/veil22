@@ -67,7 +67,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.veil22.client.VeilWidgets.CapsuleBarView;
-import static com.veil22.client.VeilWidgets.Palette;
 import static com.veil22.client.VeilWidgets.SpeedChartView;
 
 /**
@@ -96,7 +95,6 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     private NodeStore store;
     private M3Theme t;
     private Ui u;
-    private Palette pal;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService pollExec = Executors.newSingleThreadExecutor();
     private final ExecutorService actionExec = Executors.newFixedThreadPool(3);
@@ -210,7 +208,6 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         store = new NodeStore(this);
         t = M3Theme.of(this, store.getThemeMode(), store.isDynamicColor());
         u = new Ui(this, t);
-        pal = Palette.of(t);
         if (savedInstanceState != null) {
             tab = savedInstanceState.getInt("tab", TAB_HOME);
             sub = savedInstanceState.getInt("sub", SUB_NONE);
@@ -647,7 +644,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
     }
 
     @Override public Context ctx() { return this; }
-    @Override public Palette pal() { return pal; }
+    @Override public M3Theme colors() { return t; }
     @Override public NodeStore store() { return store; }
 
     @Override
@@ -1042,7 +1039,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         connsDetail.setSingleLine(true);
         connsDetail.setPadding(0, dp(2), 0, 0);
         c.addView(connsDetail);
-        connBars = new CapsuleBarView(this, pal, 10);
+        connBars = new CapsuleBarView(this, t, 10);
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, dp(26));
         bp.topMargin = dp(10);
         c.addView(connBars, bp);
@@ -1566,15 +1563,17 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         setSupporting(customRulesItem, n == 0 ? "支援 DOMAIN / SUFFIX / KEYWORD / IP-CIDR，可貼 YAML"
                 : n + " 條，優先於內建規則表");
         setSupporting(dnsItem, store.getDirectDnsText());
-        if (statIpv4 != null) {
-            boolean live = hasStatus && lastStatus != null;
-            statIpv4.setText(live ? String.valueOf(lastStatus.optInt("cn_ipv4_ranges", 0)) : "—");
-            statDomain.setText(live ? String.valueOf(lastStatus.optInt("cn_domain_count", 0)) : "—");
-            statCustom.setText(live ? String.valueOf(lastStatus.optInt("custom_rule_count", 0)) : String.valueOf(n));
-            statsHint.setText(live ? "另含大陸 IPv6 " + lastStatus.optInt("cn_ipv6_ranges", 0) + " 段 · "
-                    + NodeStore.routeModeLong(store.getRouteMode()) : "連線後顯示即時規則表統計");
-        }
+        updateRuleStats(hasStatus ? lastStatus : null, n);
         if (routeDesc != null) routeDesc.setText(ROUTE_DESC[routeIndex()]);
+    }
+
+    private void updateRuleStats(JSONObject status, int offlineCount) {
+        if (statIpv4 == null) return;
+        statIpv4.setText(status != null ? String.valueOf(status.optInt("cn_ipv4_ranges", 0)) : "—");
+        statDomain.setText(status != null ? String.valueOf(status.optInt("cn_domain_count", 0)) : "—");
+        statCustom.setText(String.valueOf(status != null ? status.optInt("custom_rule_count", 0) : offlineCount));
+        statsHint.setText(status != null ? "另含大陸 IPv6 " + status.optInt("cn_ipv6_ranges", 0) + " 段 · "
+                + NodeStore.routeModeLong(store.getRouteMode()) : "連線後顯示即時規則表統計");
     }
 
     private void applyRuleOption(int idx, boolean v) {
@@ -1920,11 +1919,11 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         if (pollExec.isShutdown() || !pollInFlight.compareAndSet(false, true)) return;
         pollExec.execute(() -> {
             try {
-                JSONObject o = api("GET", wantLogs ? "/status?logs=1" : "/status", null);
+                JSONObject o = api("GET", wantLogs ? "/status?compact=1&logs=1" : "/status?compact=1", null);
                 if (wantLogs) latestLogs = o.optJSONArray("logs");
                 ui.post(() -> applyStatus(o));
                 if (wantConns) {
-                    final JSONObject c = api("GET", "/connections", null);
+                    final JSONObject c = api("GET", "/connections?limit=30", null);
                     ui.post(() -> {
                         if (sub == SUB_CONNS && connList != null) renderConnections(c);
                     });
@@ -1967,7 +1966,7 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
         if (connBars != null) connBars.push(active);
         if (memText != null) memText.setText(formatBytes(mem));
         if (memChart != null) memChart.push(mem);
-        if (statIpv4 != null) refreshRulesTexts();
+        updateRuleStats(o, 0);
         if (sub == SUB_LOGS) renderLogs();
         if (first && ipText != null && ipInfo == null && !checkingIP) checkIp();
     }
@@ -2100,12 +2099,10 @@ public class MainActivity extends Activity implements MoreDialogs.Host {
             connList.addView(hint("暫無連線記錄"));
             return;
         }
-        int n = Math.min(items.length(), 30);
-        List<View> rows = new ArrayList<>();
-        for (int k = 0; k < n; k++) {
-            JSONObject it = items.optJSONObject(items.length() - 1 - k);
-            if (it != null) rows.add(connRow(it));
-        }
+        List<View> rows = ConnectionPreview.rows(items.length(), i -> {
+            JSONObject it = items.optJSONObject(i);
+            return it == null ? null : connRow(it);
+        });
         connList.addView(u.groupOf(rows, t.surfaceContainer), u.lpMatchWrap());
     }
 

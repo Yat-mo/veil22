@@ -227,6 +227,17 @@ func (s *MixedServer) handleSOCKS5(c net.Conn, br *bufio.Reader) error {
 	}
 }
 
+// peekEndpoint takes one consistent snapshot. A closed association wins even
+// when its slot still points at the old endpoint during teardown.
+func peekEndpoint[T any](mu *sync.Mutex, closed *bool, slot **T) (*T, error) {
+	mu.Lock()
+	defer mu.Unlock()
+	if *closed {
+		return nil, net.ErrClosed
+	}
+	return *slot, nil
+}
+
 func (s *MixedServer) handleSOCKS5UDP(tcpConn net.Conn, br *bufio.Reader, target addr.Addr) error {
 	var bindIP net.IP
 	var bindZone string
@@ -307,32 +318,16 @@ func (s *MixedServer) handleSOCKS5UDP(tcpConn net.Conn, br *bufio.Reader, target
 	defer closeAll()
 
 	getProxyStream := func() (*mux.Stream, error) {
-		outMu.Lock()
-		if closed {
-			outMu.Unlock()
-			return nil, net.ErrClosed
+		if ps, err := peekEndpoint(&outMu, &closed, &proxyStream); ps != nil || err != nil {
+			return ps, err
 		}
-		if proxyStream != nil {
-			ps := proxyStream
-			outMu.Unlock()
-			return ps, nil
-		}
-		outMu.Unlock()
 
 		proxyInitMu.Lock()
 		defer proxyInitMu.Unlock()
 
-		outMu.Lock()
-		if closed {
-			outMu.Unlock()
-			return nil, net.ErrClosed
+		if ps, err := peekEndpoint(&outMu, &closed, &proxyStream); ps != nil || err != nil {
+			return ps, err
 		}
-		if proxyStream != nil {
-			ps := proxyStream
-			outMu.Unlock()
-			return ps, nil
-		}
-		outMu.Unlock()
 
 		ctx, cancel := context.WithTimeout(context.Background(), s.DialTimeout)
 		ps, derr := s.Dialer.OpenUDP(ctx, target)
@@ -369,32 +364,16 @@ func (s *MixedServer) handleSOCKS5UDP(tcpConn net.Conn, br *bufio.Reader, target
 	}
 
 	getDirectUDP := func() (*net.UDPConn, error) {
-		outMu.Lock()
-		if closed {
-			outMu.Unlock()
-			return nil, net.ErrClosed
+		if dc, err := peekEndpoint(&outMu, &closed, &directConn); dc != nil || err != nil {
+			return dc, err
 		}
-		if directConn != nil {
-			dc := directConn
-			outMu.Unlock()
-			return dc, nil
-		}
-		outMu.Unlock()
 
 		directInitM.Lock()
 		defer directInitM.Unlock()
 
-		outMu.Lock()
-		if closed {
-			outMu.Unlock()
-			return nil, net.ErrClosed
+		if dc, err := peekEndpoint(&outMu, &closed, &directConn); dc != nil || err != nil {
+			return dc, err
 		}
-		if directConn != nil {
-			dc := directConn
-			outMu.Unlock()
-			return dc, nil
-		}
-		outMu.Unlock()
 
 		dc, derr := net.ListenUDP("udp", nil)
 		if derr != nil {

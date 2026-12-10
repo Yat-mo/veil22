@@ -259,12 +259,23 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		CNIPv6Ranges:    v6Cnt,
 		CNDomainCount:   router.DomainStats(),
 		CustomRuleCount: s.router.CustomRuleCount(),
-		RuleOptions:     s.router.Options(),
 	}
-	if r.URL.Query().Get("logs") == "1" && s.logs != nil {
+	q := r.URL.Query()
+	if q.Get("logs") == "1" && s.logs != nil {
 		resp.Logs = s.logs.Snapshot()
 	}
-	_ = json.NewEncoder(w).Encode(resp)
+	enc := json.NewEncoder(w)
+	if q.Get("compact") == "1" {
+		// Shadow only the JSON key; preserve the public StatusResponse type
+		// and the default /status schema used by older clients.
+		_ = enc.Encode(struct {
+			*StatusResponse
+			OmitOptions *struct{} `json:"rule_options,omitempty"`
+		}{StatusResponse: &resp})
+		return
+	}
+	resp.RuleOptions = s.router.Options()
+	_ = enc.Encode(resp)
 }
 
 func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
@@ -412,7 +423,11 @@ func (s *Server) handleConnections(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		return
 	}
-	recs := s.router.RecentConnections()
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil {
+		limit = -1
+	}
+	recs := s.router.RecentConnectionsLimit(limit)
 	if recs == nil {
 		recs = []router.ConnRecord{}
 	}
