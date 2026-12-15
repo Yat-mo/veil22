@@ -36,14 +36,14 @@ func TestTablesLoadedAndAccurate(t *testing.T) {
 	}
 
 	mustNotCN := []string{
-		"1.1.1.1",         // Cloudflare
-		"8.8.8.8",         // Google
-		"142.250.1.1",     // Google
-		"140.82.112.4",    // GitHub
-		"149.154.167.99",  // Telegram
-		"9.9.9.9",         // Quad9
-		"203.198.23.208",  // HK PCCW
-		"168.95.1.1",      // TW HiNet
+		"1.1.1.1",        // Cloudflare
+		"8.8.8.8",        // Google
+		"142.250.1.1",    // Google
+		"140.82.112.4",   // GitHub
+		"149.154.167.99", // Telegram
+		"9.9.9.9",        // Quad9
+		"203.198.23.208", // HK PCCW
+		"168.95.1.1",     // TW HiNet
 		"2606:4700:4700::1111",
 		"2001:4860:4860::8888",
 	}

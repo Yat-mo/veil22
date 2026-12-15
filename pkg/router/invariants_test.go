@@ -259,8 +259,8 @@ func TestQueryDirectDNSRejectsMismatchedTxID(t *testing.T) {
 		off := n
 		resp[off] = 0xC0
 		resp[off+1] = 0x0C
-		binary.BigEndian.PutUint16(resp[off+2:off+4], 1)  // A
-		binary.BigEndian.PutUint16(resp[off+4:off+6], 1)  // IN
+		binary.BigEndian.PutUint16(resp[off+2:off+4], 1) // A
+		binary.BigEndian.PutUint16(resp[off+4:off+6], 1) // IN
 		binary.BigEndian.PutUint32(resp[off+6:off+10], 60)
 		binary.BigEndian.PutUint16(resp[off+10:off+12], 4)
 		copy(resp[off+12:off+16], []byte{9, 8, 7, 6})

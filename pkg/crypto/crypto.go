@@ -19,11 +19,11 @@ import (
 )
 
 const (
-	PSKSize      = 32
-	UserIDSize   = 6
-	NonceSize    = 12
-	AEADTagSize  = 16
-	X25519Size   = 32
+	PSKSize     = 32
+	UserIDSize  = 6
+	NonceSize   = 12
+	AEADTagSize = 16
+	X25519Size  = 32
 	MLKEM768EK  = mlkem.EncapsulationKeySize768
 	MLKEM768CT  = mlkem.CiphertextSize768
 )

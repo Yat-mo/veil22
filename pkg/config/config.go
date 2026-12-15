@@ -49,30 +49,30 @@ type ServerConfig struct {
 }
 
 type ClientConfig struct {
-	Listen               string `json:"listen"`
-	Server               string `json:"server"`
+	Listen               string          `json:"listen"`
+	Server               string          `json:"server"`
 	Mode                 string          `json:"mode"`                 // phantom-tls (default) | direct-aead
 	RouteMode            string          `json:"route_mode,omitempty"` // global (default) | rule | direct
 	RulesPath            string          `json:"rules_path,omitempty"` // optional JSON options or Clash/Bettbox rule file
 	RuleOptions          *router.Options `json:"rule_options,omitempty"`
-	ServerPublicKey      string `json:"server_public_key"`
-	IdentityPSK          string `json:"identity_psk,omitempty"` // defaults to user_psk for single-user
-	UserPSK              string `json:"user_psk"`
-	SNI                  string `json:"sni,omitempty"`
-	Fingerprint          string `json:"fingerprint,omitempty"` // chrome | firefox | safari | ios | edge | randomized
-	Cipher               string `json:"cipher,omitempty"`      // aes-256-gcm | aes-128-gcm | chacha20-poly1305
-	PQ                   *bool  `json:"pq,omitempty"`          // default true (ML-KEM-768 hybrid)
-	Padding              string `json:"padding,omitempty"`
-	SpiderPath           string `json:"spider_path,omitempty"`
-	InnerTLSShaping      *bool  `json:"inner_tls_shaping,omitempty"`
-	BulkRecordJitter     *bool  `json:"bulk_record_jitter,omitempty"`
-	PoolConnections      int    `json:"pool_connections,omitempty"` // 1 = LIFO reuse; 2..8 = parallel connections
-	StreamWindowKB       int    `json:"stream_window_kb,omitempty"` // default 8192 (8 MiB)
-	MaxStreamsPerSession int    `json:"max_streams_per_session,omitempty"`
-	MinIdleSessions      int    `json:"min_idle_sessions,omitempty"`
-	IdleTimeoutSec       int    `json:"idle_timeout_sec,omitempty"`
-	KeepaliveSec         int    `json:"keepalive_sec,omitempty"`
-	InsecureSkipDecoy    bool   `json:"insecure_skip_decoy_verify,omitempty"`
+	ServerPublicKey      string          `json:"server_public_key"`
+	IdentityPSK          string          `json:"identity_psk,omitempty"` // defaults to user_psk for single-user
+	UserPSK              string          `json:"user_psk"`
+	SNI                  string          `json:"sni,omitempty"`
+	Fingerprint          string          `json:"fingerprint,omitempty"` // chrome | firefox | safari | ios | edge | randomized
+	Cipher               string          `json:"cipher,omitempty"`      // aes-256-gcm | aes-128-gcm | chacha20-poly1305
+	PQ                   *bool           `json:"pq,omitempty"`          // default true (ML-KEM-768 hybrid)
+	Padding              string          `json:"padding,omitempty"`
+	SpiderPath           string          `json:"spider_path,omitempty"`
+	InnerTLSShaping      *bool           `json:"inner_tls_shaping,omitempty"`
+	BulkRecordJitter     *bool           `json:"bulk_record_jitter,omitempty"`
+	PoolConnections      int             `json:"pool_connections,omitempty"` // 1 = LIFO reuse; 2..8 = parallel connections
+	StreamWindowKB       int             `json:"stream_window_kb,omitempty"` // default 8192 (8 MiB)
+	MaxStreamsPerSession int             `json:"max_streams_per_session,omitempty"`
+	MinIdleSessions      int             `json:"min_idle_sessions,omitempty"`
+	IdleTimeoutSec       int             `json:"idle_timeout_sec,omitempty"`
+	KeepaliveSec         int             `json:"keepalive_sec,omitempty"`
+	InsecureSkipDecoy    bool            `json:"insecure_skip_decoy_verify,omitempty"`
 }
 
 func BoolDefault(p *bool, def bool) bool {
